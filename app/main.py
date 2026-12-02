@@ -13,10 +13,11 @@ from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
 from app.db import connect, init_db
-from app.routers import jobs, stocks, trades, watchlist
+from app.routers import diagnose, jobs, stocks, trades, watchlist
 from app.routers import quotes as quotes_router
 from app.scheduler import describe_jobs
 from app.services.quotes import coverage as quote_coverage
+from app.services.review import iter_providers
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(watchlist.router)
     app.include_router(stocks.router)
     app.include_router(jobs.router)
+    app.include_router(diagnose.router)
 
     @app.exception_handler(sqlite3.OperationalError)
     async def _sqlite_error(request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
@@ -82,6 +84,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "GET  /api/quotes/{symbol}/latest",
                 "GET  /api/quotes",
                 "GET  /api/quotes/coverage",
+                "GET  /api/quotes/freshness?symbols=",
                 "POST /api/quotes/sync",
                 "GET  /api/trades",
                 "POST /api/trades",
@@ -96,6 +99,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "GET  /api/jobs",
                 "GET  /api/reviews",
                 "GET  /api/reviews/{date}",
+                "GET  /api/analyze/{symbol}",
+                "GET  /api/analyze/{symbol}/history",
             ],
         }
 
@@ -106,12 +111,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             coverage = quote_coverage(conn)
         finally:
             conn.close()
+        providers = iter_providers(settings)
         return {
             "status": "ok",
             "db": str(settings.db_path),
             "coverage": coverage,
-            "llm_configured": bool(settings.llm_api_key),
-            "llm_model": settings.llm_model if settings.llm_api_key else None,
+            "llm_configured": bool(providers),
+            "llm_model": providers[0].model if providers else None,
+            "llm_provider": providers[0].name if providers else None,
+            # 调用顺序：第一个失败自动切下一个
+            "llm_chain": [{"provider": p.name, "model": p.model} for p in providers],
+            "llm_fallback_configured": len(providers) > 1,
             "feishu_configured": bool(settings.feishu_webhook_url),
             "scheduler_enabled": settings.scheduler_enabled,
             "scheduled_jobs": describe_jobs(getattr(request.app.state, "scheduler", None)),

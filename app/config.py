@@ -81,13 +81,22 @@ class Settings:
     timezone: str = "Asia/Shanghai"
     api_token: str | None = None          # 设置后写接口需带 X-API-Token
 
-    # 大模型（OpenAI 兼容协议，OpenRouter / DeepSeek / 火山方舟都可）
+    # 大模型（OpenAI 兼容协议）。支持多源兜底：首选失败自动切备用。
+    llm_provider: str = "primary"
     llm_api_key: str | None = None
     llm_base_url: str = "https://openrouter.ai/api/v1"
     llm_model: str = "openai/gpt-4o-mini"
     llm_timeout: float = 90.0
     llm_temperature: float = 0.3
+    llm_max_tokens: int = 4000
+    llm_thinking: str = "auto"      # auto / disabled：混元 hy3、hy4 默认带思考过程
     llm_max_retries: int = 3
+
+    # 备用模型（密钥留空 = 不启用兜底，只用首选）
+    llm_fallback_provider: str = "fallback"
+    llm_fallback_api_key: str | None = None
+    llm_fallback_base_url: str | None = None
+    llm_fallback_model: str | None = None
 
     # 飞书自定义机器人
     feishu_webhook_url: str | None = None
@@ -116,12 +125,19 @@ class Settings:
             app_name=_get("APP_NAME", "my-stock API") or "my-stock API",
             timezone=_get("TZ_NAME", "Asia/Shanghai") or "Asia/Shanghai",
             api_token=_get("API_TOKEN"),
+            llm_provider=_get("LLM_PROVIDER", "primary") or "primary",
             llm_api_key=_get("LLM_API_KEY"),
             llm_base_url=_get("LLM_BASE_URL", "https://openrouter.ai/api/v1") or "",
             llm_model=_get("LLM_MODEL", "openai/gpt-4o-mini") or "openai/gpt-4o-mini",
             llm_timeout=_get_float("LLM_TIMEOUT", 90.0),
             llm_temperature=_get_float("LLM_TEMPERATURE", 0.3),
+            llm_max_tokens=_get_int("LLM_MAX_TOKENS", 4000),
+            llm_thinking=(_get("LLM_THINKING", "auto") or "auto").lower(),
             llm_max_retries=_get_int("LLM_MAX_RETRIES", 3),
+            llm_fallback_provider=_get("LLM_FALLBACK_PROVIDER", "fallback") or "fallback",
+            llm_fallback_api_key=_get("LLM_FALLBACK_API_KEY"),
+            llm_fallback_base_url=_get("LLM_FALLBACK_BASE_URL"),
+            llm_fallback_model=_get("LLM_FALLBACK_MODEL"),
             feishu_webhook_url=_get("FEISHU_WEBHOOK_URL"),
             feishu_webhook_secret=_get("FEISHU_WEBHOOK_SECRET"),
             feishu_timeout=_get_float("FEISHU_TIMEOUT", 10.0),

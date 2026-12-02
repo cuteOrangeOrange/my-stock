@@ -29,6 +29,10 @@ class ReviewError(RuntimeError):
     """复盘生成失败（网络、鉴权、响应不可解析等）。"""
 
 
+class _FatalLLMError(ReviewError):
+    """不可重试的失败：key 无效、模型名不存在、参数被拒（4xx）。"""
+
+
 # --------------------------------------------------------------------------- #
 # 模型输出的结构约束（字段尽量宽松，避免模型多说一句就整体作废）
 # --------------------------------------------------------------------------- #
@@ -253,26 +257,90 @@ def _extract_json(text: str) -> dict[str, Any]:
     raise ReviewError("模型返回中找不到 JSON 对象")
 
 
-def call_llm(messages: list[dict[str, str]], settings: Settings) -> str:
-    if not settings.llm_api_key:
-        raise ReviewError("未配置 LLM_API_KEY")
+# --------------------------------------------------------------------------- #
+# 模型调用：多源兜底（首选失败自动切备用）
+# --------------------------------------------------------------------------- #
 
-    url = settings.llm_base_url.rstrip("/") + "/chat/completions"
+@dataclass(frozen=True)
+class LLMProvider:
+    """一个 OpenAI 兼容端点。name 只用于日志 / 健康检查展示，不参与请求。"""
+
+    name: str
+    api_key: str
+    base_url: str
+    model: str
+
+    def endpoint(self) -> str:
+        return self.base_url.rstrip("/") + "/chat/completions"
+
+    @property
+    def label(self) -> str:
+        return f"{self.name}({self.model})"
+
+
+def iter_providers(settings: Settings) -> list[LLMProvider]:
+    """按优先级返回已配置的端点：首选在前、备用在后；没填密钥的直接跳过。"""
+    chain: list[LLMProvider] = []
+    if settings.llm_api_key:
+        chain.append(
+            LLMProvider(
+                name=settings.llm_provider or "primary",
+                api_key=settings.llm_api_key,
+                base_url=settings.llm_base_url,
+                model=settings.llm_model,
+            )
+        )
+    if settings.llm_fallback_api_key and settings.llm_fallback_model:
+        fallback = LLMProvider(
+            name=settings.llm_fallback_provider or "fallback",
+            api_key=settings.llm_fallback_api_key,
+            base_url=settings.llm_fallback_base_url or settings.llm_base_url,
+            model=settings.llm_fallback_model,
+        )
+        # 首选备用配成同一个端点同一个模型时，不要再试一遍
+        if not any(p.base_url == fallback.base_url and p.model == fallback.model for p in chain):
+            chain.append(fallback)
+    return chain
+
+
+# 混元系（含腾讯 TokenHub）的 hy3 / hy4 默认输出思考过程
+HUNYUAN_HOSTS = ("tokenhub.tencentmaas.com", "api.hunyuan.cloud.tencent.com")
+
+
+def build_payload(
+    provider: LLMProvider,
+    messages: list[dict[str, str]],
+    settings: Settings,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": provider.model,
+        "messages": messages,
+        "temperature": settings.llm_temperature,
+        "max_tokens": settings.llm_max_tokens,
+    }
+    # hy3 / hy4 默认先写几千字推理再给正文，小 max_tokens 会只剩空 content；
+    # 关掉思考后同一 prompt 从 28s 降到 4s，结论质量无明显差别。
+    if settings.llm_thinking == "disabled" and any(h in provider.base_url for h in HUNYUAN_HOSTS):
+        payload["thinking"] = {"type": "disabled"}
+    return payload
+
+
+def _call_provider(
+    provider: LLMProvider,
+    messages: list[dict[str, str]],
+    settings: Settings,
+) -> str:
+    """对单个端点发一次请求，带指数退避重试；4xx 属配置问题，不重试。"""
     headers = {
-        "Authorization": f"Bearer {settings.llm_api_key}",
+        "Authorization": f"Bearer {provider.api_key}",
         "Content-Type": "application/json",
     }
-    if "openrouter" in settings.llm_base_url:
+    if "openrouter" in provider.base_url:
         headers["HTTP-Referer"] = "http://localhost"
         headers["X-Title"] = "my-stock review"
 
-    payload = {
-        "model": settings.llm_model,
-        "messages": messages,
-        "temperature": settings.llm_temperature,
-        "max_tokens": 2000,
-    }
-
+    payload = build_payload(provider, messages, settings)
+    url = provider.endpoint()
     last_error: Exception | None = None
     for attempt in range(1, max(1, settings.llm_max_retries) + 1):
         try:
@@ -281,23 +349,67 @@ def call_llm(messages: list[dict[str, str]], settings: Settings) -> str:
             if response.status_code in (429, 500, 502, 503, 504):
                 raise ReviewError(f"模型服务返回 {response.status_code}: {response.text[:200]}")
             if response.status_code >= 400:
-                # 4xx 多为鉴权/参数问题，重试没有意义
-                raise ReviewError(f"模型调用失败 {response.status_code}: {response.text[:300]}")
+                # 鉴权 / 模型名 / 参数类错误，重试只是浪费 3 秒
+                raise _FatalLLMError(f"模型调用失败 {response.status_code}: {response.text[:300]}")
             data = response.json()
             choices = data.get("choices") or []
             if not choices:
                 raise ReviewError(f"模型返回结构异常: {str(data)[:200]}")
             return choices[0].get("message", {}).get("content", "") or ""
+        except _FatalLLMError as exc:
+            # 4xx 不重试，直接交给上一层切备用
+            last_error = exc
+            break
         except (httpx.HTTPError, ReviewError) as exc:
             last_error = exc
             if attempt >= settings.llm_max_retries:
                 break
             delay = min(30.0, 2 ** (attempt - 1))
-            logger.warning("模型调用第 %d/%d 次失败: %s，%.0fs 后重试",
-                           attempt, settings.llm_max_retries, exc, delay)
+            logger.warning("%s 第 %d/%d 次调用失败: %s，%.0fs 后重试",
+                           provider.label, attempt, settings.llm_max_retries, exc, delay)
             time.sleep(delay)
 
-    raise ReviewError(f"模型调用重试 {settings.llm_max_retries} 次后仍失败: {last_error}")
+    raise ReviewError(f"重试 {settings.llm_max_retries} 次后仍失败: {last_error}")
+
+
+def call_llm_with_provider(
+    messages: list[dict[str, str]],
+    settings: Settings,
+) -> tuple[str, LLMProvider]:
+    """按链依次尝试，返回 (回复文本, 真正成功的端点)。
+
+    首选返回 401/404（key 或模型名不对）、429（限流）、超时、空回复时，
+    都会自动落到备用端点；只有全部失败才抛 ReviewError。
+    """
+    providers = iter_providers(settings)
+    if not providers:
+        raise ReviewError("未配置任何大模型（LLM_API_KEY 为空）")
+
+    failures: list[str] = []
+    for index, provider in enumerate(providers):
+        try:
+            text = _call_provider(provider, messages, settings)
+        except ReviewError as exc:
+            failures.append(f"{provider.label}: {exc}")
+            if index + 1 < len(providers):
+                logger.warning("模型 %s 失败，切换到备用 %s", provider.label, providers[index + 1].label)
+            continue
+        if not text.strip():
+            failures.append(f"{provider.label}: 返回内容为空")
+            if index + 1 < len(providers):
+                logger.warning("模型 %s 返回空内容，切换到备用 %s", provider.label, providers[index + 1].label)
+            continue
+        if index > 0:
+            logger.info("首选模型不可用，已由备用 %s 完成调用", provider.label)
+        return text, provider
+
+    raise ReviewError("所有模型均不可用 —— " + "；".join(failures))
+
+
+def call_llm(messages: list[dict[str, str]], settings: Settings) -> str:
+    """兼容旧调用（只关心文本，不关心是谁答的）。"""
+    text, _ = call_llm_with_provider(messages, settings)
+    return text
 
 
 # --------------------------------------------------------------------------- #
@@ -417,7 +529,7 @@ def generate_review(context: dict[str, Any], settings: Settings) -> ReviewResult
     ]
 
     try:
-        raw = call_llm(messages, settings)
+        raw, provider = call_llm_with_provider(messages, settings)
     except ReviewError as exc:
         logger.error("大模型复盘失败，降级为规则摘要: %s", exc)
         payload = build_fallback_review(context, str(exc))
@@ -445,10 +557,11 @@ def generate_review(context: dict[str, Any], settings: Settings) -> ReviewResult
         trade_date=context["trade_date"],
         payload=payload,
         markdown=render_markdown(payload),
-        model=settings.llm_model if not degraded else "fallback(rule-based)",
+        # 记真实答话的模型名，备用顶上时不会冒充首选
+        model=provider.model if not degraded else "fallback(rule-based)",
         degraded=degraded,
         raw_text=raw,
-        meta={"raw_length": len(raw)},
+        meta={"raw_length": len(raw), "provider": provider.name},
     )
 
 
