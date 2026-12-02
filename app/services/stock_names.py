@@ -1,0 +1,114 @@
+"""股票名称库：让「加自选」支持输入中文名。
+
+akshare 的 `stock_info_a_code_name()` 一次返回全市场 5000+ 条代码/名称，
+耗时数秒且要翻十几页，所以不放在请求路径上反复拉：
+第一次用到时抓一次写进 `stock_name` 表，之后按 TTL 过期才刷新。
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+from datetime import datetime, timedelta
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+#: 名称库多久算过期（A 股改名/上市不频繁，7 天足够）
+TTL_DAYS = 7
+
+#: 冷启动时多个请求同时到达，只让一个去抓，其余等它抓完
+_load_lock = threading.Lock()
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def count(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COUNT(*) FROM stock_name").fetchone()[0]
+
+
+def _is_stale(conn: sqlite3.Connection, ttl_days: int = TTL_DAYS) -> bool:
+    row = conn.execute("SELECT MAX(updated_at) FROM stock_name").fetchone()
+    if not row or not row[0]:
+        return True
+    try:
+        latest = datetime.fromisoformat(row[0])
+    except ValueError:
+        return True
+    return datetime.now() - latest > timedelta(days=ttl_days)
+
+
+def refresh(conn: sqlite3.Connection) -> int:
+    """从 akshare 拉全量代码/名称并覆盖写入；返回库内总条数。"""
+    import akshare as ak
+
+    frame = ak.stock_info_a_code_name()
+    if frame is None or frame.empty:
+        raise RuntimeError("akshare 返回空的股票名称列表")
+
+    code_col = "code" if "code" in frame.columns else frame.columns[0]
+    name_col = "name" if "name" in frame.columns else frame.columns[1]
+    now = _now()
+
+    rows: list[tuple[str, str, str]] = []
+    for code, name in zip(frame[code_col].tolist(), frame[name_col].tolist()):
+        digits = "".join(ch for ch in str(code) if ch.isdigit())
+        label = str(name).strip()
+        if len(digits) == 6 and label:
+            rows.append((digits, label, now))
+
+    with conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO stock_name (symbol, name, source, updated_at) VALUES (?, ?, 'akshare', ?)",
+            rows,
+        )
+    logger.info("股票名称库已刷新：%d 条", len(rows))
+    return count(conn)
+
+
+def ensure_loaded(conn: sqlite3.Connection, *, force: bool = False, ttl_days: int = TTL_DAYS) -> int:
+    """库里空/过期就抓一次；抓取失败不抛错，退化成"只能按代码搜"。"""
+    if not force and count(conn) > 0 and not _is_stale(conn, ttl_days):
+        return count(conn)
+
+    with _load_lock:
+        # 拿到锁后再判一次：等锁期间可能已经被别的请求灌好了
+        if not force and count(conn) > 0 and not _is_stale(conn, ttl_days):
+            return count(conn)
+        try:
+            return refresh(conn)
+        except Exception as exc:  # noqa: BLE001 - 名称库拿不到不该阻断加自选
+            logger.warning("股票名称库刷新失败，暂时只能按代码搜索: %s", exc)
+            return count(conn)
+
+
+def search(conn: sqlite3.Connection, query: str, limit: int = 10) -> list[dict[str, Any]]:
+    """按 6 位代码前缀 或 中文名包含 搜索，代码/前缀命中优先。"""
+    text = query.strip()
+    if not text:
+        return []
+
+    limit = max(1, min(limit, 50))
+    if text.isdigit():
+        rows = conn.execute(
+            "SELECT symbol, name FROM stock_name WHERE symbol LIKE ? ORDER BY symbol LIMIT ?",
+            (f"{text}%", limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT symbol, name FROM stock_name WHERE name LIKE ? LIMIT ?",
+            (f"%{text}%", limit * 4),
+        ).fetchall()
+        # 名字以关键词开头的排前面（「茅台」-> 贵州茅台 排在 茅台酱香 之后也没关系，主要保证短名优先）
+        rows.sort(key=lambda row: (not row[1].startswith(text), len(row[1]), row[0]))
+        rows = rows[:limit]
+
+    return [{"symbol": row[0], "name": row[1]} for row in rows]
+
+
+def lookup(conn: sqlite3.Connection, symbol: str) -> str | None:
+    row = conn.execute("SELECT name FROM stock_name WHERE symbol = ?", (symbol,)).fetchone()
+    return row[0] if row else None

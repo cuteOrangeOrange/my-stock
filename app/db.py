@@ -1,0 +1,114 @@
+"""SQLite 访问层：连接工厂、表结构、依赖注入。"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Iterator
+
+SCHEMA = """
+-- 交易日志
+CREATE TABLE IF NOT EXISTS trade_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol      TEXT    NOT NULL,
+    name        TEXT,
+    side        TEXT    NOT NULL CHECK (side IN ('buy', 'sell')),
+    trade_date  TEXT    NOT NULL,                 -- YYYY-MM-DD
+    trade_time  TEXT,                             -- HH:MM(:SS)，可空
+    price       REAL    NOT NULL CHECK (price > 0),
+    quantity    INTEGER NOT NULL CHECK (quantity > 0),
+    fee         REAL    NOT NULL DEFAULT 0 CHECK (fee >= 0),
+    reason      TEXT,
+    plan        TEXT,
+    emotion     TEXT,
+    tags        TEXT    NOT NULL DEFAULT '[]',    -- JSON 数组
+    note        TEXT,
+    created_at  TEXT    NOT NULL,
+    updated_at  TEXT    NOT NULL,
+    deleted_at  TEXT                              -- 软删除
+);
+CREATE INDEX IF NOT EXISTS idx_trade_symbol_date ON trade_log (symbol, trade_date);
+CREATE INDEX IF NOT EXISTS idx_trade_date ON trade_log (trade_date);
+
+-- 自选股
+CREATE TABLE IF NOT EXISTS watchlist (
+    symbol     TEXT PRIMARY KEY,
+    name       TEXT,
+    note       TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+-- 每日复盘存档
+CREATE TABLE IF NOT EXISTS daily_review (
+    trade_date TEXT PRIMARY KEY,
+    headline   TEXT,
+    structured TEXT NOT NULL,                     -- 大模型输出的 JSON
+    markdown   TEXT NOT NULL,
+    model      TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- 股票名称库（首次按中文名搜索时从 akshare 拉全量，7 天后过期刷新）
+CREATE TABLE IF NOT EXISTS stock_name (
+    symbol     TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    source     TEXT NOT NULL DEFAULT 'akshare',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stock_name_name ON stock_name (name);
+
+-- 交易日历（缓存 akshare 的交易日，避免每次判交易日都请求网络）
+CREATE TABLE IF NOT EXISTS trade_calendar (
+    trade_date TEXT PRIMARY KEY,
+    is_open    INTEGER NOT NULL
+);
+"""
+
+
+def connect(db_path: Path, readonly: bool = False) -> sqlite3.Connection:
+    """每次调用返回新连接。
+
+    check_same_thread=False 是必须的：FastAPI 会把同步依赖和同步端点分别丢进
+    线程池，二者未必是同一个线程；每请求独立连接 + 串行使用，关掉该检查是安全的。
+    否则会偶发 "SQLite objects created in a thread can only be used in that same thread"。
+    """
+    path = Path(db_path)
+    if readonly:
+        uri = f"file:{path}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=15.0, check_same_thread=False)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, timeout=15.0, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 10000")
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db(db_path: Path) -> None:
+    """建表（幂等）。行情表由采集器负责创建，这里只保证本服务的表存在。"""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 行情表：与 fetch_a_share_daily.py 共用同一个文件时通常已存在，
+    # 首次单独启动服务时也保证表结构可用（DDL 与采集器保持一致）
+    from fetch_a_share_daily import DDL as QUOTE_DDL  # 延迟导入，避免循环依赖
+
+    conn = connect(path)
+    try:
+        with conn:
+            conn.executescript(QUOTE_DDL)
+            conn.executescript(SCHEMA)
+    finally:
+        conn.close()
+
+
+def db_dependency(db_path: Path, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+    conn = connect(db_path, readonly=readonly)
+    try:
+        yield conn
+    finally:
+        conn.close()
