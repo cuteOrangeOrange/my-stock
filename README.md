@@ -54,7 +54,7 @@ my-stock/
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-cp .env.example .env          # 填 LLM_API_KEY / FEISHU_WEBHOOK_URL
+cp .env.example .env          # 填 LLM_API_KEY（首选+备用）/ FEISHU_WEBHOOK_URL
 
 # 先把行情灌进库
 python fetch_a_share_daily.py -f symbols.txt --start 20200101
@@ -99,6 +99,8 @@ python test_fetch_a_share_daily.py
 | GET | `/api/jobs` | 定时任务与下次触发时间 |
 | GET | `/api/reviews` | 复盘存档列表 |
 | GET | `/api/reviews/{date}` | 某日复盘详情 |
+| GET | `/api/analyze/{symbol}` | AI 诊断：趋势 / 关键位 / 量价配合（`?refresh=true` 强制重算） |
+| GET | `/api/analyze/{symbol}/history` | 该标的历史诊断缓存 |
 
 几个例子：
 
@@ -122,6 +124,35 @@ curl -X POST localhost:8000/api/jobs/close-review -H 'Content-Type: application/
 ```
 
 配置了 `API_TOKEN` 后，写接口需带 `X-API-Token` 头。
+
+## 收盘后自动补齐当日行情
+
+服务端不做「页面一打开就全量同步」这种重活，只做一次轻量比对：
+
+1. 前端 `refresh()` 先调 `GET /api/quotes/freshness?symbols=...`；
+2. 后端按传入的 symbols **逐个**比对 `MAX(trade_date)`（不是全库取最大值，
+   否则某只已更新会掩盖其余标的）；
+3. 只有「今天是交易日」且「已过 `SYNC_CUTOFF`（默认 15:05）」且「该股最新日期 < 今天」
+   才判定 stale，前端只对 `stale_symbols` 发 `POST /api/quotes/sync`，并提示
+   「已同步 2026-12-02 收盘行情（4 只 / 4 根）」；
+4. 盘中（未到 cutoff）与非交易日一律不催同步；`trade_calendar` 未缓存时用
+   `weekday() < 5` 粗判，避免每次刷新都联网拉日历。
+
+```bash
+curl 'localhost:8000/api/quotes/freshness?symbols=688049,600487,002379'
+# -> {"today":"2026-12-02","market_closed":true,"needs_sync":false,
+#     "latest_date":"2026-12-02","stale_symbols":[], ...}
+```
+
+### 两个必须知道的限制
+
+- **同步是串行的**：akshare 里新浪日历、cninfo 系数据源内部用 `py_mini_racer` 跑 V8，
+  多线程同时初始化会让整个 Python 进程 `abort`（`libmini_racer` FATAL）。
+  因此 `market_sync.sync_symbols` 用进程内 `_SYNC_LOCK` 包住整段，
+  并发请求排队执行；前端也用 `refreshInFlight` 防 React StrictMode 的双次 effect。
+- **涨跌幅是算出来的**：新浪、腾讯日线只给 OHLCV，不含 `pct_change`（东财才有）。
+  多源降级后 `latest_bar` / `latest_snapshot` 会用前收盘补齐涨跌额、涨跌幅、振幅，
+  否则表里这一列会因为数据源不同而变成「—」。
 
 ## 定时任务
 
@@ -161,13 +192,35 @@ cron: 15:35, 周一至周五, Asia/Shanghai
 
 仍失败或网络/鉴权报错，则走**规则降级**：用统计口径生成一份"涨跌家数 + 交易笔数 + 风险提示"的摘要，标 `fallback(rule-based)`，任务状态 `degraded`，飞书照常推送并标注降级。这样定时任务不会因为第三方挂掉而静默失败。
 
-换模型只改 `.env`：
+### 模型链：首选失败自动切备用
+
+`.env` 里配两组，按顺序尝试，前一组挂了自动换后一组，**不会因为首选挂了就降级成规则结论**：
 
 ```ini
-LLM_BASE_URL=https://openrouter.ai/api/v1   # 或 https://api.deepseek.com/v1、火山方舟
-LLM_MODEL=openai/gpt-4o-mini
+# 首选：腾讯混元（TokenHub 新平台）
+LLM_PROVIDER=hunyuan
 LLM_API_KEY=sk-xxx
+LLM_BASE_URL=https://tokenhub.tencentmaas.com/v1
+LLM_MODEL=hy4-flash
+
+# 备用：DeepSeek（留空则不启用兜底）
+LLM_FALLBACK_PROVIDER=deepseek
+LLM_FALLBACK_API_KEY=sk-yyy
+LLM_FALLBACK_BASE_URL=https://api.deepseek.com/v1
+LLM_FALLBACK_MODEL=deepseek-chat
+
+LLM_THINKING=disabled   # 混元 hy3/hy4 默认先写几千字思考，关掉 28s → 4s
+LLM_MAX_TOKENS=4000
 ```
+
+- **什么时候切**：401/404/422 等 4xx（key 或模型名不对，直接切，不浪费 3 次重试）、429/5xx（退避重试 3 次后切）、超时、返回空正文；
+- **什么时候降级**：整条链都不可用，才回落 `fallback(rule-based)`，飞书照常推送并标注降级；
+- **缓存键是实际答话的模型名**：备用顶上时不会冒充首选，抽屉底部标「（首选不可用，已切备用）」；
+- 自检：`python check_llm.py` 逐个探活，打印每个端点的真实请求地址、状态码与建议。
+
+> 腾讯两个入口的 key **不通用**：TokenHub 新平台 `https://tokenhub.tencentmaas.com/v1`（模型 `hy4-flash` / `hy3`），
+> 老混元控制台 `https://api.hunyuan.cloud.tencent.com/v1`（模型 `hunyuan-turbos-latest`）。
+> 用错入口会返回 `401 Incorrect API key`。
 
 ## 中文名加自选
 
@@ -177,6 +230,34 @@ LLM_API_KEY=sk-xxx
 - 检索走 `GET /api/stocks/search?q=`：纯数字按 `symbol LIKE 'x%'` 前缀匹配，中文按 `name LIKE '%x%'`，并按「是否以关键词开头 → 名字长度 → 代码」排序，所以打「银行」第一条不会是名字很长的杂鱼；
 - 名称库拿不到（网络问题）时**只告警不报错**，退化成"只能按代码搜"，不会把加自选整条链路拖死；
 - 联想选中后前端把 `{symbol, name}` 一起 `POST /api/watchlist`（本身是 upsert），自选表里就带着中文名了。
+
+## AI 行情诊断
+
+K 线卡片右上角（价格旁边）的 **AI 诊断** 按钮，点开是右侧抽屉。
+
+链路：`GET /api/analyze/{symbol}` →
+读 `stock_daily` 最近 **180 根**不复权日线 → 现算指标（MA5/MA20/MA60、5/10/20/60 日涨跌幅、
+20/60 日区间高低点与分位、量比、5 日/20 日均量比、20 日均振幅）→ 组装 Prompt →
+调大模型 → 解析 JSON → 落 `stock_diagnosis` 缓存。
+
+模型只被要求回答三件事：**① 趋势判断 ② 关键支撑与压力 ③ 量价配合**，
+外加风险点与后续观察信号。Prompt 里三条硬约束：只用量价数据（不编消息面/基本面）、
+关键位必须是数据里真实出现过的价格、不给买卖指令。
+
+```bash
+# 首次（可能命中当日缓存）
+curl "localhost:8000/api/analyze/688049"
+# 强制重算
+curl "localhost:8000/api/analyze/688049?refresh=true"
+```
+
+缓存口径：同一 `(标的, 交易日, 模型)` 只算一次。降级结果的 model 是
+`fallback(rule-based)`，等配好 `LLM_API_KEY` 后键不同会自动重算，不会把降级结论当永久缓存。
+
+**没有大模型也能用**：`LLM_API_KEY` 未配置或调用失败时，按均线排列 + 区间位置 + 量比
+生成规则版结论（`degraded: true`），抽屉里会标明「规则降级」并给出原因。
+
+模型与复盘共用同一条链（混元优先、DeepSeek 兜底），配置见上面的「模型链」一节。
 
 ## 飞书
 
@@ -199,6 +280,7 @@ LLM_API_KEY=sk-xxx
 | `trade_calendar` | 交易日历缓存 |
 | `sync_log` | 每只股票最近一次同步状态（采集器写入） |
 | `stock_name` | 全市场代码/名称字典（5582 只 A 股），给中文名检索用 |
+| `stock_diagnosis` | AI 诊断缓存，主键 `(symbol, trade_date, model)` |
 
 ## Web 看板
 
@@ -219,6 +301,22 @@ LLM_API_KEY=sk-xxx
 - 今日交易流水：按时间倒序，展示标签、情绪、理由、计划，支持删除（软删除）。
 
 技术选型：React 19 + TypeScript（`strict`，构建前 `tsc --noEmit`）+ Tailwind v4（`@tailwindcss/vite`，无 config 文件）。开发期 `/api` 由 Vite 代理到 `127.0.0.1:8000`，前端只写相对路径；独立部署时设 `VITE_API_BASE` 指向后端。
+
+### 暗色 / 亮色主题
+
+右上角的日/月按钮切换，选择记在 `localStorage` 的 `my-stock:theme`（首次访问默认暗色）。`index.html` 里有一小段预执行脚本先写 `<html data-theme>`，避免刷新时先亮后暗闪一下。
+
+颜色全部走 CSS 变量，只在 `web/src/index.css` 两处出现：`:root` 是亮色值，`[data-theme='dark']` 覆盖成暗色。再通过 `@theme inline` 映射成语义 class：
+
+| class | 用途 |
+| --- | --- |
+| `bg-bg` / `bg-panel` / `bg-pop` | 页面底色 / 卡片 / 浮层（下拉、tooltip） |
+| `border-line` / `border-line-2` / `border-line-3` | 分割线 / 控件描边 / hover 描边 |
+| `text-ink` / `text-ink-2` / `text-muted` / `text-subtle` / `text-faint` | 五级文字层级 |
+| `text-up` / `text-down` / `bg-up-soft` / `bg-down-soft` | 红涨绿跌（亮色下用深一档，暗色下用浅一档） |
+| `bg-soft` / `bg-hover` / `bg-active` / `bg-input` | 浅填充 / hover / 选中 / 输入框 |
+
+`@theme inline` 让产物里是 `var(--bg)` 本身而不是编译期快照，所以切主题只是改 `data-theme`，不会重新生成 CSS。K 线是纯 SVG，里面同样用 `var(--up)` / `var(--chart-grid)` 这类变量，所以图表也跟着换色。新增一个颜色只需要：两份变量各加一行 → `@theme inline` 里加一行映射。
 
 ```bash
 cd web

@@ -56,13 +56,48 @@ def list_bars(
     return _rows_to_dicts(rows)
 
 
+def _prev_close(conn: sqlite3.Connection, symbol: str, trade_date: str, adjust: str) -> float | None:
+    row = conn.execute(
+        "SELECT close FROM stock_daily WHERE symbol = ? AND adjust = ? AND trade_date < ? "
+        "ORDER BY trade_date DESC LIMIT 1",
+        (symbol, adjust, trade_date),
+    ).fetchone()
+    return float(row["close"]) if row and row["close"] is not None else None
+
+
+def _fill_derived(conn: sqlite3.Connection, bar: dict[str, Any], adjust: str) -> dict[str, Any]:
+    """上游缺字段时用前收盘补齐涨跌额/涨跌幅/振幅。
+
+    新浪、腾讯日线只给 OHLCV，不含 pct_change；东财才有。
+    多源降级后如果不补，前端表里的「涨跌幅」会变成「—」。
+    """
+    close = bar.get("close")
+    if close is None:
+        return bar
+    empty = any(bar.get(key) is None for key in ("change", "pct_change", "amplitude"))
+    if not empty:
+        return bar
+    prev = _prev_close(conn, bar["symbol"], bar["trade_date"], adjust)
+    if not prev:
+        return bar
+    if bar.get("change") is None:
+        bar["change"] = round(float(close) - prev, 4)
+    if bar.get("pct_change") is None:
+        bar["pct_change"] = round((float(close) - prev) / prev * 100, 4)
+    if bar.get("amplitude") is None and bar.get("high") is not None and bar.get("low") is not None:
+        bar["amplitude"] = round((float(bar["high"]) - float(bar["low"])) / prev * 100, 4)
+    return bar
+
+
 def latest_bar(conn: sqlite3.Connection, symbol: str, adjust: str = "") -> dict[str, Any] | None:
     row = conn.execute(
         f"SELECT {', '.join(BAR_COLUMNS)} FROM stock_daily "
         "WHERE symbol = ? AND adjust = ? ORDER BY trade_date DESC LIMIT 1",
         (symbol, adjust),
     ).fetchone()
-    return {key: row[key] for key in BAR_COLUMNS} if row else None
+    if not row:
+        return None
+    return _fill_derived(conn, {key: row[key] for key in BAR_COLUMNS}, adjust)
 
 
 def latest_snapshot(
@@ -87,7 +122,7 @@ def latest_snapshot(
     sql += " ORDER BY symbol"
     rows = conn.execute(sql, params).fetchall()
     return [
-        {key: row[key] for key in ("symbol",) + BAR_COLUMNS}
+        _fill_derived(conn, {key: row[key] for key in ("symbol",) + BAR_COLUMNS}, adjust)
         for row in rows
     ]
 

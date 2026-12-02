@@ -27,9 +27,19 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.db import connect, init_db  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.services import feishu, review  # noqa: E402
+from app.services import diagnose, feishu, review  # noqa: E402
 
 DATES = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+
+
+def _provider(model: str = "test-model", name: str = "test") -> review.LLMProvider:
+    """测试用端点：模型名与 settings.llm_model 对齐，才能命中缓存键。"""
+    return review.LLMProvider(
+        name=name,
+        api_key="test-key",
+        base_url="https://example.invalid/v1",
+        model=model,
+    )
 
 
 def seed_bars(db_path: Path, symbol: str = "600519", adjust: str = "") -> None:
@@ -215,6 +225,24 @@ def test_watchlist_flow(client):
     assert client.get("/api/watchlist").json()["count"] == 0
 
 
+def test_new_watchlist_item_goes_first(client):
+    """用户明确要求：最新添加的排在最前面。"""
+    for symbol in ("600519", "000001", "300750"):
+        assert client.post("/api/watchlist", json={"symbol": symbol}).status_code == 201
+    order = [item["symbol"] for item in client.get("/api/watchlist").json()["items"]]
+    assert order == ["300750", "000001", "600519"]
+
+
+def test_readd_existing_keeps_its_position(client):
+    """重复 POST 已存在的标的只更新名称，不该把它顶到最前或沉到最后。"""
+    client.post("/api/watchlist", json={"symbol": "600519"})
+    client.post("/api/watchlist", json={"symbol": "000001"})
+    assert client.post("/api/watchlist", json={"symbol": "600519", "name": "贵州茅台"}).status_code == 201
+    items = client.get("/api/watchlist").json()["items"]
+    assert [item["symbol"] for item in items] == ["000001", "600519"]
+    assert items[1]["name"] == "贵州茅台"
+
+
 def test_sync_endpoint_uses_watchlist(client, monkeypatch):
     from app.services import market_sync
 
@@ -259,7 +287,8 @@ def test_close_job_end_to_end(client, monkeypatch):
         captured.update(payload)
         return {"code": 0, "msg": "success"}
 
-    monkeypatch.setattr(review, "call_llm", lambda messages, settings: VALID_LLM_JSON)
+    monkeypatch.setattr(review, "call_llm_with_provider",
+                        lambda messages, settings: (VALID_LLM_JSON, _provider()))
     monkeypatch.setattr(feishu, "_post", fake_post)
 
     response = client.post("/api/jobs/close-review", json={
@@ -285,7 +314,7 @@ def test_close_job_end_to_end(client, monkeypatch):
 
 def test_close_job_degrades_when_llm_fails(client, monkeypatch):
     sent: dict = {}
-    monkeypatch.setattr(review, "call_llm",
+    monkeypatch.setattr(review, "call_llm_with_provider",
                         lambda *a, **kw: (_ for _ in ()).throw(review.ReviewError("模拟 429")))
     monkeypatch.setattr(feishu, "_post", lambda payload, settings: sent.update(payload) or {"code": 0})
 
@@ -474,3 +503,363 @@ def test_watchlist_keeps_name_from_search(client, settings):
     assert client.post("/api/watchlist", json=item).status_code == 201
     stored = client.get("/api/watchlist").json()["items"][0]
     assert (stored["symbol"], stored["name"]) == ("002594", "比亚迪")
+
+
+# --------------------------------------------------------------------------- #
+# AI 行情诊断
+# --------------------------------------------------------------------------- #
+
+DIAGNOSIS_JSON = json.dumps({
+    "trend": {"label": "上升趋势", "strength": "中",
+              "reasons": ["收盘 106.00 站上 MA5 与 MA20", "近 20 日 +6.00%"]},
+    "levels": {
+        "support": [{"price": 100.0, "label": "20 日低点", "reason": "区间下沿"}],
+        "resistance": [{"price": 110.0, "label": "20 日高点", "reason": "区间上沿"}],
+    },
+    "volume_price": {"verdict": "量价齐升", "comment": "放量上行，参与度提升。"},
+    "risk": ["涨幅已大，注意回踩"],
+    "watch": ["能否站稳 MA20"],
+    "one_line": "均线多头排列，量价配合良好",
+}, ensure_ascii=False)
+
+
+def seed_long_bars(db_path: Path, symbol: str = "600519", days: int = 40) -> None:
+    """诊断至少要 20 根，单独造一段更长的日线。"""
+    init_db(db_path)
+    conn = connect(db_path)
+    rows = []
+    for index in range(days):
+        close = 100.0 + index * 0.3 + (2.0 if index % 2 else -2.0)
+        day = f"2024-03-{index + 1:02d}" if index < 31 else f"2024-04-{index - 30:02d}"
+        rows.append((
+            symbol, day, "", close - 0.5, close + 1.0, close - 1.0, close,
+            1000 + index * 30, close * (1000 + index * 30), 1.5, 1.0, 0.5, 0.8,
+            "2024-04-30T16:00:00",
+        ))
+    with conn:
+        conn.executemany(
+            """INSERT INTO stock_daily (symbol, trade_date, adjust, open, high, low, close,
+               volume, amount, amplitude, pct_change, change, turnover, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (symbol, trade_date, adjust) DO UPDATE SET close = excluded.close""",
+            rows,
+        )
+    conn.close()
+
+
+@pytest.fixture
+def long_client(settings: Settings):
+    seed_long_bars(settings.db_path)
+    app = create_app(settings)
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def test_analyze_needs_enough_bars(client):
+    # 默认种子只有 4 根日线，连 MA20 都没有
+    response = client.get("/api/analyze/600519")
+    assert response.status_code == 422
+    assert "至少需要 20 根" in response.json()["detail"]
+
+
+def test_analyze_calls_model_then_hits_cache(long_client, monkeypatch):
+    calls: list[str] = []
+
+    def fake_llm(messages, settings):
+        calls.append(messages[-1]["content"])
+        return DIAGNOSIS_JSON
+
+    monkeypatch.setattr(diagnose, "call_llm_with_provider",
+                        lambda messages, settings: (fake_llm(messages, settings), _provider()))
+
+    first = long_client.get("/api/analyze/600519").json()
+    assert first["cached"] is False
+    assert first["degraded"] is False
+    assert first["model"] == "test-model"
+    assert first["result"]["trend"]["label"] == "上升趋势"
+    assert first["result"]["levels"]["support"][0]["price"] == 100.0
+    # prompt 里带了真实算出来的指标，不是让模型自己算
+    assert "MA20" in calls[0] and "量比" in calls[0]
+    assert first["metrics"]["bars"] == 40
+
+    second = long_client.get("/api/analyze/600519").json()
+    assert second["cached"] is True
+    assert len(calls) == 1, "同一交易日同一模型不应重复调用"
+
+    refreshed = long_client.get("/api/analyze/600519", params={"refresh": "true"}).json()
+    assert refreshed["cached"] is False
+    assert len(calls) == 2
+
+
+def test_analyze_degrades_when_llm_fails(long_client, monkeypatch):
+    monkeypatch.setattr(
+        diagnose, "call_llm_with_provider",
+        lambda *a, **kw: (_ for _ in ()).throw(review.ReviewError("模拟 429")),
+    )
+
+    body = long_client.get("/api/analyze/600519").json()
+    assert body["degraded"] is True
+    assert body["model"] == "fallback(rule-based)"
+    assert body["result"]["trend"]["label"] in {"上升趋势", "下降趋势", "震荡整理", "趋势不明"}
+    # 降级也要给出可核对的关键位
+    assert body["result"]["levels"]["support"] or body["result"]["levels"]["resistance"]
+    assert "不构成投资建议" in body["result"]["disclaimer"]
+
+
+def test_analyze_degrades_without_api_key(long_client, monkeypatch):
+    monkeypatch.setattr(long_client.app.state, "settings",
+                        replace(long_client.app.state.settings, llm_api_key=None))
+    # 依赖注入拿的是 app.state.settings，换成无 key 的实例
+    monkeypatch.setattr("app.deps.get_settings", lambda: long_client.app.state.settings)
+
+    body = long_client.get("/api/analyze/600519").json()
+    assert body["degraded"] is True
+    assert body["model"] == "fallback(rule-based)"
+    assert "LLM_API_KEY" in json.dumps(body["result"], ensure_ascii=False)
+
+
+def test_analyze_history_lists_cache(client, monkeypatch):
+    seed_long_bars(client.app.state.settings.db_path)
+    # 先跑一次诊断把缓存写进去（打桩成降级，避免真的联网）
+    monkeypatch.setattr(
+        diagnose, "call_llm_with_provider",
+        lambda *a, **kw: (_ for _ in ()).throw(review.ReviewError("离线测试")),
+    )
+    assert client.get("/api/analyze/600519").status_code == 200
+    body = client.get("/api/analyze/600519/history").json()
+    assert body["symbol"] == "600519"
+    assert body["count"] >= 1
+    assert "one_line" in body["items"][0]
+
+
+# --------------------------------------------------------------------------- #
+# 模型链：首选（混元）失败自动切备用（DeepSeek）
+# --------------------------------------------------------------------------- #
+
+def _chain_settings(**overrides) -> Settings:
+    base = replace(
+        Settings(),
+        llm_provider="hunyuan",
+        llm_api_key="hunyuan-key",
+        llm_base_url="https://api.hunyuan.cloud.tencent.com/v1",
+        llm_model="hunyuan-turbos-latest",
+        llm_fallback_provider="deepseek",
+        llm_fallback_api_key="deepseek-key",
+        llm_fallback_base_url="https://api.deepseek.com/v1",
+        llm_fallback_model="deepseek-chat",
+    )
+    return replace(base, **overrides) if overrides else base
+
+
+def test_iter_providers_orders_primary_first():
+    chain = review.iter_providers(_chain_settings())
+    assert [p.name for p in chain] == ["hunyuan", "deepseek"]
+    assert chain[0].endpoint() == "https://api.hunyuan.cloud.tencent.com/v1/chat/completions"
+
+
+def test_iter_providers_skips_missing_and_duplicate():
+    # 首选没填 key 时，链上只剩备用，不会因为首选空着就整体不可用
+    only_fallback = _chain_settings(llm_api_key=None)
+    assert [p.name for p in review.iter_providers(only_fallback)] == ["deepseek"]
+
+    # 首选和备用配成同一个端点同一个模型，没必要试两遍
+    duplicate = _chain_settings(
+        llm_base_url="https://api.deepseek.com/v1",
+        llm_model="deepseek-chat",
+    )
+    assert len(review.iter_providers(duplicate)) == 1
+
+    assert review.iter_providers(_chain_settings(llm_api_key=None, llm_fallback_api_key=None)) == []
+
+
+def test_llm_chain_uses_primary_when_ok(monkeypatch):
+    tried: list[str] = []
+
+    def fake(provider, messages, settings):
+        tried.append(provider.name)
+        return "ok"
+
+    monkeypatch.setattr(review, "_call_provider", fake)
+    text, provider = review.call_llm_with_provider(
+        [{"role": "user", "content": "hi"}], _chain_settings()
+    )
+    assert (text, provider.name) == ("ok", "hunyuan")
+    assert tried == ["hunyuan"], "首选成功就不该再去打备用"
+
+
+def test_llm_chain_falls_back_when_primary_fails(monkeypatch):
+    def fake(provider, messages, settings):
+        if provider.name == "hunyuan":
+            raise review.ReviewError("模型调用失败 401: invalid api key")
+        return '{"ok": true}'
+
+    monkeypatch.setattr(review, "_call_provider", fake)
+    text, provider = review.call_llm_with_provider(
+        [{"role": "user", "content": "hi"}], _chain_settings()
+    )
+    assert text == '{"ok": true}'
+    assert (provider.name, provider.model) == ("deepseek", "deepseek-chat")
+
+
+def test_llm_chain_treats_empty_reply_as_failure(monkeypatch):
+    def fake(provider, messages, settings):
+        return "" if provider.name == "hunyuan" else "备用答案"
+
+    monkeypatch.setattr(review, "_call_provider", fake)
+    text, provider = review.call_llm_with_provider(
+        [{"role": "user", "content": "hi"}], _chain_settings()
+    )
+    assert (text, provider.name) == ("备用答案", "deepseek")
+
+
+def test_llm_chain_reports_every_failure(monkeypatch):
+    monkeypatch.setattr(
+        review, "_call_provider",
+        lambda provider, messages, settings: (_ for _ in ()).throw(review.ReviewError("boom")),
+    )
+    with pytest.raises(review.ReviewError) as excinfo:
+        review.call_llm_with_provider([{"role": "user", "content": "hi"}], _chain_settings())
+    message = str(excinfo.value)
+    assert "hunyuan" in message and "deepseek" in message
+
+
+def test_analyze_records_which_model_answered(long_client, monkeypatch):
+    settings = _chain_settings(db_path=long_client.app.state.settings.db_path)
+    monkeypatch.setattr(long_client.app.state, "settings", settings)
+    monkeypatch.setattr("app.deps.get_settings", lambda: settings)
+
+    backup = review.LLMProvider(
+        name="deepseek",
+        api_key="k",
+        base_url="https://api.deepseek.com/v1",
+        model="deepseek-chat",
+    )
+    monkeypatch.setattr(
+        diagnose, "call_llm_with_provider",
+        lambda messages, settings: (DIAGNOSIS_JSON, backup),
+    )
+
+    body = long_client.get("/api/analyze/600519").json()
+    assert body["degraded"] is False
+    assert body["model"] == "deepseek-chat", "备用顶上时不能冒充首选模型名"
+    assert body["meta"]["provider"] == "deepseek"
+    assert body["meta"]["fallback_used"] is True
+
+    # 备用模型的结论单独缓存，再点一次不重复烧 token
+    monkeypatch.setattr(
+        diagnose, "call_llm_with_provider",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("不该再调用模型")),
+    )
+    again = long_client.get("/api/analyze/600519").json()
+    assert again["cached"] is True
+    assert again["model"] == "deepseek-chat"
+
+
+def test_payload_disables_thinking_for_hunyuan():
+    hunyuan = review.LLMProvider(
+        name="hunyuan", api_key="k",
+        base_url="https://tokenhub.tencentmaas.com/v1", model="hy4-flash",
+    )
+    payload = review.build_payload(
+        hunyuan, [{"role": "user", "content": "x"}],
+        _chain_settings(llm_thinking="disabled"),
+    )
+    assert payload["thinking"] == {"type": "disabled"}
+    assert payload["max_tokens"] == 4000
+
+
+def test_payload_keeps_thinking_when_auto_or_non_hunyuan():
+    default = review.build_payload(
+        _provider(), [{"role": "user", "content": "x"}], _chain_settings(),
+    )
+    assert "thinking" not in default, "auto 时不能擅自改人家的推理行为"
+
+    deepseek = review.LLMProvider(
+        name="deepseek", api_key="k",
+        base_url="https://api.deepseek.com/v1", model="deepseek-chat",
+    )
+    payload = review.build_payload(
+        deepseek, [{"role": "user", "content": "x"}], _chain_settings(llm_thinking="disabled"),
+    )
+    assert "thinking" not in payload, "thinking 参数只对混元系追加"
+
+
+def test_client_error_is_not_retried(monkeypatch):
+    class Response:
+        status_code = 401
+        text = "invalid api key"
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(review.httpx, "Client", Client)
+    monkeypatch.setattr(
+        review.time, "sleep",
+        lambda *_: (_ for _ in ()).throw(AssertionError("4xx 是配置问题，不该重试")),
+    )
+    with pytest.raises(review.ReviewError):
+        review._call_provider(
+            _provider(), [{"role": "user", "content": "hi"}], _chain_settings(),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 行情新鲜度：收盘后自动补当日
+# --------------------------------------------------------------------------- #
+
+def test_freshness_flags_stale_symbols_after_close():
+    from app.db import connect as _connect
+    from app.services import market_sync
+
+    settings = replace(Settings(), db_path=Path(tempfile.mkdtemp()) / "fresh.db")
+    seed_bars(settings.db_path)  # 种子数据停在 2024-01-05
+    conn = _connect(settings.db_path)
+
+    result = market_sync.freshness(
+        conn, cutoff="15:05", symbols=["600519"], now=datetime(2024, 1, 8, 16, 0),
+    )
+    assert result["market_closed"] is True
+    assert result["is_trading_day"] is True
+    assert result["expected_date"] == "2024-01-08"
+    assert result["stale_symbols"] == ["600519"]
+    assert result["needs_sync"] is True
+
+
+def test_freshness_quiet_before_close_and_on_weekend():
+    from app.db import connect as _connect
+    from app.services import market_sync
+
+    settings = replace(Settings(), db_path=Path(tempfile.mkdtemp()) / "fresh2.db")
+    seed_bars(settings.db_path)
+    conn = _connect(settings.db_path)
+
+    # 盘中：日线还没走完，不该催着同步
+    intraday = market_sync.freshness(
+        conn, cutoff="15:05", symbols=["600519"], now=datetime(2024, 1, 8, 11, 0),
+    )
+    assert intraday["needs_sync"] is False
+    assert intraday["expected_date"] is None
+
+    # 周末：非交易日
+    weekend = market_sync.freshness(
+        conn, cutoff="15:05", symbols=["600519"], now=datetime(2024, 1, 6, 16, 0),
+    )
+    assert weekend["is_trading_day"] is False
+    assert weekend["needs_sync"] is False
+
+
+def test_freshness_endpoint(client):
+    body = client.get("/api/quotes/freshness", params={"symbols": "600519"}).json()
+    assert body["today"]
+    assert "needs_sync" in body
+    assert isinstance(body["stale_symbols"], list)

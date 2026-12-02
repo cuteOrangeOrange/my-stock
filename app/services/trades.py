@@ -174,7 +174,7 @@ def add_watch(conn: sqlite3.Connection, symbol: str, name: str | None, note: str
         conn.execute(
             """
             INSERT INTO watchlist (symbol, name, note, sort_order, created_at)
-            VALUES (?, ?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM watchlist), 0), ?)
+            VALUES (?, ?, ?, COALESCE((SELECT MIN(sort_order) - 1 FROM watchlist), 0), ?)
             ON CONFLICT (symbol) DO UPDATE SET
                 name = COALESCE(excluded.name, watchlist.name),
                 note = COALESCE(excluded.note, watchlist.note)
@@ -186,6 +186,11 @@ def add_watch(conn: sqlite3.Connection, symbol: str, name: str | None, note: str
 
 
 def list_watch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """按 sort_order 升序返回，也就是「最新加的在最前面」。
+
+    add_watch 插入时取 MIN(sort_order) - 1，所以新标的永远排第一；
+    已存在的标的被再次 POST 只会更新名称/备注，不会挪动位置。
+    """
     rows = conn.execute("SELECT * FROM watchlist ORDER BY sort_order, symbol").fetchall()
     return [dict(row) for row in rows]
 

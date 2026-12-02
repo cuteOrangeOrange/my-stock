@@ -26,6 +26,19 @@ def get_coverage(
     return quotes.coverage(conn, adjust)
 
 
+@router.get("/freshness", summary="库里行情是否已更新到最近收盘日")
+def get_freshness(
+    conn: Annotated[sqlite3.Connection, Depends(get_conn)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    symbols: str | None = Query(default=None, description="逗号分隔；不传则看全库"),
+    adjust: str = Query(default="", description="'' / qfq / hfq"),
+) -> dict[str, Any]:
+    wanted = [item.strip() for item in (symbols or "").split(",") if item.strip()] or None
+    return market_sync.freshness(
+        conn, cutoff=settings.sync_cutoff, adjust=adjust, symbols=wanted,
+    )
+
+
 @router.get("", summary="多只股票的最新快照")
 def get_snapshot(
     conn: Annotated[sqlite3.Connection, Depends(get_conn)],
