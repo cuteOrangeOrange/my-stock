@@ -63,6 +63,19 @@ CREATE TABLE IF NOT EXISTS trade_calendar (
     trade_date TEXT PRIMARY KEY,
     is_open    INTEGER NOT NULL
 );
+
+-- AI 诊断缓存：同一 (标的, 交易日, 模型) 只算一次，避免重复烧 token
+CREATE TABLE IF NOT EXISTS stock_diagnosis (
+    symbol     TEXT    NOT NULL,
+    trade_date TEXT    NOT NULL,                   -- 诊断所依据的最后一根 K 线日期
+    model      TEXT    NOT NULL,
+    structured TEXT    NOT NULL,                   -- 模型输出的 JSON
+    bars       INTEGER NOT NULL DEFAULT 0,         -- 参与诊断的日线根数
+    degraded   INTEGER NOT NULL DEFAULT 0,         -- 1 = 规则降级结论
+    created_at TEXT    NOT NULL,
+    PRIMARY KEY (symbol, trade_date, model)
+);
+CREATE INDEX IF NOT EXISTS idx_diagnosis_symbol ON stock_diagnosis (symbol, trade_date);
 """
 
 
