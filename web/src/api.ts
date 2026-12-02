@@ -1,4 +1,5 @@
 import type {
+  DiagnoseResponse,
   QuoteSeries,
   SnapshotRow,
   StockName,
@@ -72,6 +73,25 @@ export const api = {
       scheduler_enabled: boolean
     }>('/health'),
 
+  /** 库里的行情是否已更新到最近收盘日（收盘后返回 needs_sync=true） */
+  freshness: (symbols?: string[]) =>
+    request<{
+      today: string
+      now: string
+      cutoff: string
+      market_closed: boolean
+      is_trading_day: boolean
+      calendar_cached: boolean
+      expected_date: string | null
+      latest_date: string | null
+      stale_symbols: string[]
+      needs_sync: boolean
+    }>(
+      `/api/quotes/freshness${
+        symbols && symbols.length ? `?symbols=${encodeURIComponent(symbols.join(','))}` : ''
+      }`,
+    ),
+
   watchlist: () => request<{ count: number; items: WatchItem[] }>('/api/watchlist'),
 
   addWatch: (symbol: string, name?: string) =>
@@ -103,6 +123,15 @@ export const api = {
 
   bars: (symbol: string, limit = 120) =>
     request<QuoteSeries>(`/api/quotes/${symbol}?limit=${limit}&ma=5,20`),
+
+  /** AI 行情诊断：同一交易日同一模型走后端缓存，refresh=true 强制重算 */
+  analyze: (symbol: string, options: { refresh?: boolean; lookback?: number } = {}) => {
+    const query = new URLSearchParams()
+    if (options.refresh) query.set('refresh', 'true')
+    if (options.lookback) query.set('lookback', String(options.lookback))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<DiagnoseResponse>(`/api/analyze/${symbol}${suffix}`)
+  },
 
   trades: (start?: string, end?: string, limit = 50) => {
     const query = new URLSearchParams({ limit: String(limit) })

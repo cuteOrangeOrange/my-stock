@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Bar, SnapshotRow, Trade, TradeStats, WatchItem } from './types'
 import { api } from './api'
 import { Header } from './components/Header'
@@ -7,7 +7,9 @@ import { CandleChart } from './components/CandleChart'
 import { TradeForm } from './components/TradeForm'
 import { TradeLog } from './components/TradeLog'
 import { StatsPanel } from './components/StatsPanel'
+import { DiagnoseDrawer } from './components/DiagnoseDrawer'
 import { todayISO } from './lib/format'
+import { useTheme } from './hooks/useTheme'
 
 export default function App() {
   const [watchlist, setWatchlist] = useState<WatchItem[]>([])
@@ -23,7 +25,9 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false)
   const [chartVersion, setChartVersion] = useState(0)
   const [syncingSymbol, setSyncingSymbol] = useState<string | null>(null)
+  const [diagnoseSymbol, setDiagnoseSymbol] = useState<string | null>(null)
 
+  const { theme, toggle: toggleTheme } = useTheme()
   const today = todayISO()
   const selectedName = watchlist.find((item) => item.symbol === selected)?.name ?? ''
 
@@ -33,13 +37,44 @@ export default function App() {
     setStats(stat)
   }, [today])
 
+  const lastAutoSync = useRef(0)
+  const refreshInFlight = useRef(false)
+
+  /** 收盘后若库里最新 K 线还停在上一个交易日，先补当天行情；返回给用户看的提示 */
+  const syncIfStale = useCallback(async (symbols: string[]): Promise<string | null> => {
+    if (Date.now() - lastAutoSync.current < 60_000) return null
+    try {
+      const fresh = await api.freshness(symbols)
+      if (!fresh.needs_sync) return null
+      lastAutoSync.current = Date.now()
+      const result = await api.sync(fresh.stale_symbols.length ? fresh.stale_symbols : symbols)
+      if (result.error > 0) {
+        return `${result.error} 只标的同步失败（上游可能限流），稍后再点刷新试试`
+      }
+      if (result.rows === 0) {
+        // 没有新增说明已经是当天数据（或上游暂未放出），不打扰
+        return null
+      }
+      const done = fresh.stale_symbols.length || symbols.length
+      return `已同步 ${fresh.today} 收盘行情（${done} 只 / ${result.rows} 根）`
+    } catch {
+      return null // 新鲜度检查失败不影响读库
+    }
+  }, [])
+
   const refresh = useCallback(async () => {
+    // StrictMode 会把首个 effect 跑两次，重入会重复触发同步
+    if (refreshInFlight.current) return
+    refreshInFlight.current = true
     setRefreshing(true)
     try {
       const { items } = await api.watchlist()
       setWatchlist(items)
       const symbols = items.map((item) => item.symbol)
+      let note: string | null = null
       if (symbols.length > 0) {
+        // 先把库补到最新交易日，再读快照，避免页面停在昨天
+        note = await syncIfStale(symbols)
         const snapshot = await api.snapshot(symbols)
         setRows(snapshot.items)
         setSelected((prev) => (prev && symbols.includes(prev) ? prev : symbols[0]))
@@ -49,15 +84,16 @@ export default function App() {
       }
       await loadTrades()
       setStatus('online')
-      setBanner(null)
+      setBanner(note)
       setChartVersion((version) => version + 1)
     } catch (error) {
       setStatus('offline')
       setBanner(error instanceof Error ? error.message : '加载失败，请检查后端')
     } finally {
+      refreshInFlight.current = false
       setRefreshing(false)
     }
-  }, [loadTrades])
+  }, [loadTrades, syncIfStale])
 
   // 首次加载
   useEffect(() => {
@@ -153,23 +189,25 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-full bg-[#08090b]">
+    <div className="min-h-full bg-bg">
       <Header
         status={status}
         lastDate={lastDate || null}
         refreshing={refreshing}
         onRefresh={() => void refresh()}
         overview={stats?.overview ?? null}
+        theme={theme}
+        onToggleTheme={toggleTheme}
       />
 
       <main className="mx-auto max-w-[1600px] px-4 pb-12 pt-4 sm:px-5">
         {banner ? (
-          <div className="mb-4 flex items-center gap-3 rounded-xl border border-rose-500/25 bg-rose-500/[0.07] px-4 py-2.5 text-[12px] text-rose-300">
+          <div className="mb-4 flex items-center gap-3 rounded-xl border border-rose-500/25 bg-up-soft px-4 py-2.5 text-[12px] text-up">
             <span className="flex-1">{banner}</span>
             <button
               type="button"
               onClick={() => void refresh()}
-              className="rounded-md border border-rose-500/30 px-2 py-1 text-[11px] transition hover:bg-rose-500/10"
+              className="rounded-md border border-rose-500/30 px-2 py-1 text-[11px] transition hover:bg-up-soft"
             >
               重试
             </button>
@@ -195,6 +233,7 @@ export default function App() {
               bars={bars}
               loading={chartLoading}
               error={chartError}
+              onDiagnose={setDiagnoseSymbol}
             />
             <StatsPanel stats={stats} />
           </section>
@@ -212,7 +251,13 @@ export default function App() {
           </aside>
         </div>
 
-        <footer className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-neutral-600">
+        <DiagnoseDrawer
+          symbol={diagnoseSymbol}
+          name={watchlist.find((item) => item.symbol === diagnoseSymbol)?.name ?? ''}
+          onClose={() => setDiagnoseSymbol(null)}
+        />
+
+        <footer className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-faint">
           <span>数据源：本地 SQLite（akshare 日线）</span>
           <span>API：FastAPI /api</span>
           <span>红涨绿跌</span>

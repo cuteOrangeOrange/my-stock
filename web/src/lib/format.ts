@@ -32,13 +32,13 @@ export const fmtMoney = (value?: number | null): string => {
 
 /** 红涨绿跌（A 股约定，和美股相反） */
 export const trendColor = (value?: number | null): string => {
-  if (value == null || value === 0) return 'text-neutral-400'
-  return value > 0 ? 'text-rose-400' : 'text-emerald-400'
+  if (value == null || value === 0) return 'text-muted'
+  return value > 0 ? 'text-up' : 'text-down'
 }
 
 export const trendBg = (value?: number | null): string => {
-  if (value == null || value === 0) return 'bg-neutral-500/10 text-neutral-300'
-  return value > 0 ? 'bg-rose-500/10 text-rose-400' : 'bg-emerald-500/10 text-emerald-400'
+  if (value == null || value === 0) return 'bg-soft-2 text-muted'
+  return value > 0 ? 'bg-up-soft text-up' : 'bg-down-soft text-down'
 }
 
 export const todayISO = (): string => {

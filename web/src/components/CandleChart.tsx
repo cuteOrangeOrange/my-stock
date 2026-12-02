@@ -10,13 +10,15 @@ interface Props {
   bars: Bar[]
   loading: boolean
   error: string | null
+  /** 点「AI 诊断」：由 App 打开抽屉 */
+  onDiagnose?: (symbol: string) => void
 }
 
 const HEIGHT = 384
 const PAD = { top: 12, right: 58, bottom: 24, left: 14 }
 
 /** 简易 K 线：纯 SVG 手绘，不引图表库（体积极小、样式完全可控）。 */
-export function CandleChart({ symbol, name, bars, loading, error }: Props) {
+export function CandleChart({ symbol, name, bars, loading, error, onDiagnose }: Props) {
   const [sizeRef, width] = useElementSize<HTMLDivElement>()
   const [hover, setHover] = useState<number | null>(null)
 
@@ -118,25 +120,46 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
             : '选择左侧任意标的查看'
         }
         right={
-          latest ? (
-            <div className="flex items-baseline gap-2">
-              <span className={`tnum text-[18px] font-semibold ${trendColor(latest.pct_change)}`}>
-                {fmtPrice(latest.close)}
-              </span>
-              <span className={`tnum text-[12px] ${trendColor(latest.pct_change)}`}>
-                {fmtPct(latest.pct_change)}
-              </span>
-            </div>
-          ) : null
+          <div className="flex items-center gap-2.5">
+            {latest ? (
+              <div className="flex items-baseline gap-2">
+                <span className={`tnum text-[18px] font-semibold ${trendColor(latest.pct_change)}`}>
+                  {fmtPrice(latest.close)}
+                </span>
+                <span className={`tnum text-[12px] ${trendColor(latest.pct_change)}`}>
+                  {fmtPct(latest.pct_change)}
+                </span>
+              </div>
+            ) : null}
+            {symbol && onDiagnose ? (
+              <button
+                type="button"
+                onClick={() => onDiagnose(symbol)}
+                title="读取最近 180 根日线，给出趋势 / 关键位 / 量价配合"
+                className="group flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-up-soft px-2 py-1 text-[11px] font-medium text-up transition hover:border-rose-500/60 hover:bg-up-soft/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/30"
+              >
+                <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path
+                    d="M6 1l1.1 2.9L10 5l-2.9 1.1L6 9 4.9 6.1 2 5l2.9-1.1L6 1z"
+                    stroke="currentColor"
+                    strokeWidth="1"
+                    strokeLinejoin="round"
+                  />
+                  <circle cx="9.4" cy="9.4" r="1.1" stroke="currentColor" strokeWidth="0.9" />
+                </svg>
+                AI 诊断
+              </button>
+            ) : null}
+          </div>
         }
       />
 
-      <div className="flex items-center gap-4 px-5 pt-3 text-[10px] text-neutral-500">
+      <div className="flex items-center gap-4 px-5 pt-3 text-[10px] text-subtle">
         <span className="flex items-center gap-1.5">
-          <span className="h-[2px] w-3 rounded bg-amber-400" /> MA5
+          <span className="h-[2px] w-3 rounded bg-ma5" /> MA5
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="h-[2px] w-3 rounded bg-sky-400" /> MA20
+          <span className="h-[2px] w-3 rounded bg-ma20" /> MA20
         </span>
         <span className="ml-auto">红涨绿跌</span>
       </div>
@@ -148,11 +171,11 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
         onMouseLeave={() => setHover(null)}
       >
         {loading ? (
-          <div className="grid h-[384px] place-items-center text-[12px] text-neutral-500">
+          <div className="grid h-[384px] place-items-center text-[12px] text-subtle">
             加载中…
           </div>
         ) : bars.length === 0 ? (
-          <div className="grid h-[384px] place-items-center px-6 text-center text-[12px] text-neutral-500">
+          <div className="grid h-[384px] place-items-center px-6 text-center text-[12px] text-subtle">
             {error ?? '该标的暂无行情数据，请先跑一次同步'}
           </div>
         ) : (
@@ -165,14 +188,13 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
                   x2={geo.chartWidth - PAD.right}
                   y1={tick.y}
                   y2={tick.y}
-                  stroke="#ffffff"
-                  strokeOpacity={0.05}
+                  stroke="var(--chart-grid)"
                   strokeDasharray="3 4"
                 />
                 <text
                   x={geo.chartWidth - PAD.right + 8}
                   y={tick.y + 3}
-                  fill="#6b7280"
+                  fill="var(--chart-axis)"
                   fontSize={10}
                   className="tnum"
                 >
@@ -187,8 +209,7 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
               x2={geo.chartWidth - PAD.right}
               y1={geo.volTop}
               y2={geo.volTop}
-              stroke="#ffffff"
-              strokeOpacity={0.06}
+              stroke="var(--chart-grid)"
             />
 
             {/* 蜡烛 */}
@@ -198,7 +219,7 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
               const high = bar.high ?? Math.max(open, close)
               const low = bar.low ?? Math.min(open, close)
               const rising = close >= open
-              const color = rising ? '#fb7185' : '#34d399'
+              const color = rising ? 'var(--up)' : 'var(--down)'
               const cx = geo.x(index)
               const bodyTop = geo.yPrice(Math.max(open, close))
               const bodyBottom = geo.yPrice(Math.min(open, close))
@@ -235,10 +256,10 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
 
             {/* 均线 */}
             {geo.ma5 ? (
-              <path d={geo.ma5} fill="none" stroke="#fbbf24" strokeWidth={1.2} opacity={0.9} />
+              <path d={geo.ma5} fill="none" stroke="var(--ma5)" strokeWidth={1.2} opacity={0.9} />
             ) : null}
             {geo.ma20 ? (
-              <path d={geo.ma20} fill="none" stroke="#38bdf8" strokeWidth={1.2} opacity={0.9} />
+              <path d={geo.ma20} fill="none" stroke="var(--ma20)" strokeWidth={1.2} opacity={0.9} />
             ) : null}
 
             {/* 日期轴 */}
@@ -247,7 +268,7 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
                 key={date}
                 x={Math.min(Math.max(geo.x(index), 24), geo.chartWidth - PAD.right - 4)}
                 y={HEIGHT - 8}
-                fill="#6b7280"
+                fill="var(--chart-axis)"
                 fontSize={10}
                 textAnchor="middle"
               >
@@ -262,8 +283,7 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
                 x2={geo.x(hover)}
                 y1={PAD.top}
                 y2={geo.volTop + geo.volH}
-                stroke="#ffffff"
-                strokeOpacity={0.18}
+                stroke="var(--chart-cross)"
                 strokeDasharray="3 3"
               />
             ) : null}
@@ -272,7 +292,7 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
 
         {active ? (
           <div
-            className="pointer-events-none absolute top-2 z-10 w-[186px] rounded-lg border border-white/10 bg-[#14161b]/95 px-2.5 py-2 text-[11px] shadow-xl backdrop-blur"
+            className="pointer-events-none absolute top-2 z-10 w-[186px] rounded-lg border border-line-2 bg-pop/95 px-2.5 py-2 text-[11px] shadow-xl backdrop-blur"
             style={{
               left: Math.min(
                 Math.max(geo.x(hover ?? 0) - 93, 6),
@@ -280,38 +300,38 @@ export function CandleChart({ symbol, name, bars, loading, error }: Props) {
               ),
             }}
           >
-            <div className="mb-1 flex items-center justify-between text-neutral-400">
+            <div className="mb-1 flex items-center justify-between text-muted">
               <span className="tnum">{active.trade_date}</span>
               <span className={`tnum ${trendColor(active.pct_change)}`}>
                 {fmtPct(active.pct_change)}
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-neutral-400">
+            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-muted">
               <span>
-                开 <span className="tnum text-neutral-200">{fmtPrice(active.open)}</span>
+                开 <span className="tnum text-ink">{fmtPrice(active.open)}</span>
               </span>
               <span>
-                高 <span className="tnum text-neutral-200">{fmtPrice(active.high)}</span>
+                高 <span className="tnum text-ink">{fmtPrice(active.high)}</span>
               </span>
               <span>
-                低 <span className="tnum text-neutral-200">{fmtPrice(active.low)}</span>
+                低 <span className="tnum text-ink">{fmtPrice(active.low)}</span>
               </span>
               <span>
-                收 <span className="tnum text-neutral-200">{fmtPrice(active.close)}</span>
+                收 <span className="tnum text-ink">{fmtPrice(active.close)}</span>
               </span>
               <span>
-                量 <span className="tnum text-neutral-200">{fmtVolume(active.volume)}万手</span>
+                量 <span className="tnum text-ink">{fmtVolume(active.volume)}万手</span>
               </span>
               <span>
-                额 <span className="tnum text-neutral-200">{fmtAmount(active.amount)}</span>
+                额 <span className="tnum text-ink">{fmtAmount(active.amount)}</span>
               </span>
               <span>
                 MA5{' '}
-                <span className="tnum text-amber-300">{fmtPrice(active.ma5)}</span>
+                <span className="tnum text-warn">{fmtPrice(active.ma5)}</span>
               </span>
               <span>
                 MA20{' '}
-                <span className="tnum text-sky-300">{fmtPrice(active.ma20)}</span>
+                <span className="tnum text-info">{fmtPrice(active.ma20)}</span>
               </span>
             </div>
           </div>

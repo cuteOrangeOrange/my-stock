@@ -17,17 +17,17 @@ const EMOTIONS = ['冷静', '犹豫', '急躁', '贪婪', '恐惧']
 const CAPITAL_KEY = 'my-stock:capital'
 
 const fieldClass =
-  'w-full rounded-lg border border-white/[0.08] bg-black/30 px-2.5 py-2 text-[12.5px] text-neutral-100 outline-none transition placeholder:text-neutral-600 focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/10'
-const labelClass = 'mb-1.5 block text-[11px] text-neutral-500'
+  'w-full rounded-lg border border-line-2 bg-input px-2.5 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/10'
+const labelClass = 'mb-1.5 block text-[11px] text-subtle'
 
 export function TradeForm({ watchlist, selected, rows, positions, onCreated }: Props) {
   const [symbol, setSymbol] = useState(selected ?? '')
   const [side, setSide] = useState<Side>('buy')
   const [price, setPrice] = useState('')
   const [capital, setCapital] = useState(() => Number(localStorage.getItem(CAPITAL_KEY) ?? 100000))
-  const [pct, setPct] = useState(20)
-  const [manual, setManual] = useState(false)
-  const [manualQty, setManualQty] = useState('')
+  // 金额（元）是主输入；用户直接改股数时以股数为准，金额跟着反算
+  const [amountInput, setAmountInput] = useState('')
+  const [qtyInput, setQtyInput] = useState('')
   const [tags, setTags] = useState<string[]>([])
   const [reason, setReason] = useState('')
   const [emotion, setEmotion] = useState('冷静')
@@ -60,16 +60,65 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
     localStorage.setItem(CAPITAL_KEY, String(capital))
   }, [capital])
 
-  const priceNum = Number(price)
-  // A 股买入按 100 股一手取整；卖出允许零股（持仓可能不足一手）
-  const autoQty =
-    side === 'buy'
-      ? priceNum > 0
-        ? Math.floor((capital * pct) / 100 / priceNum / 100) * 100
-        : 0
-      : Math.floor((positionQty * pct) / 100)
-  const quantity = manual ? Number(manualQty) || 0 : autoQty
-  const amount = priceNum > 0 && quantity > 0 ? priceNum * quantity : 0
+  const priceNum = Number(price) || 0
+  const amountNum = Number(amountInput) || 0
+  // 股数为 null = 以金额为准（自动折算）；非 null = 用户直接敲了股数
+  const qtyTyped = qtyInput.trim() === '' ? null : Number(qtyInput) || 0
+
+  // 金额 → 股数：买入按 100 股一手向下取整，卖出允许零股且不超过持仓
+  const qtyFromAmount = useMemo(() => {
+    if (!(priceNum > 0) || !(amountNum > 0)) return 0
+    const raw = amountNum / priceNum
+    if (side === 'buy') return Math.floor(raw / 100) * 100
+    const whole = Math.floor(raw + 1e-6)
+    return positionQty > 0 ? Math.min(whole, positionQty) : whole
+  }, [amountNum, priceNum, side, positionQty])
+
+  const quantity = qtyTyped ?? qtyFromAmount
+  const amount = priceNum > 0 ? Number((quantity * priceNum).toFixed(2)) : 0
+
+  // 滑块的百分比只是金额的另一种表达，拖动仍然可用，但不是唯一入口
+  const capacity = side === 'buy' ? capital : positionQty * priceNum
+  const sliderPct = capacity > 0 ? Math.min(100, Math.max(0, Math.round((amount / capacity) * 100))) : 0
+
+  function onAmountChange(raw: string) {
+    const cleaned = raw.replace(/[^\d.]/g, '')
+    if (!/^\d*\.?\d{0,2}$/.test(cleaned)) return
+    setAmountInput(cleaned)
+    setQtyInput('')
+  }
+
+  function onQtyChange(raw: string) {
+    const cleaned = raw.replace(/[^\d]/g, '')
+    setQtyInput(cleaned)
+    if (cleaned === '') setAmountInput('')
+  }
+
+  function applyPct(nextPct: number) {
+    if (side === 'buy') {
+      setAmountInput(String(Math.round((capital * nextPct) / 100)))
+      setQtyInput('')
+      return
+    }
+    const target = nextPct >= 100 ? positionQty : Math.floor((positionQty * nextPct) / 100)
+    setQtyInput(String(target))
+    setAmountInput(target > 0 ? String(Number((target * priceNum).toFixed(2))) : '')
+  }
+
+  function applyAmount(next?: number) {
+    if (next != null) {
+      setAmountInput(String(next))
+      setQtyInput('')
+      return
+    }
+    // 全部：卖出按持仓整股，买入按可用资金
+    if (side === 'sell' && positionQty > 0) {
+      setQtyInput(String(positionQty))
+      return
+    }
+    setAmountInput(String(Math.round(capital)))
+    setQtyInput('')
+  }
 
   function toggleTag(tag: string) {
     setTags((prev) => (prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]))
@@ -83,7 +132,11 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
     if (!symbol) return setError('请选择标的')
     if (!(priceNum > 0)) return setError('买入价需大于 0')
     if (!Number.isFinite(quantity) || quantity <= 0) {
-      return setError(side === 'buy' ? '按当前仓位算出 0 股，请调高仓位或改用「手动股数」' : '卖出数量为 0，请检查持仓或手动输入')
+      return setError(
+        side === 'buy'
+          ? `金额 ${fmtMoney(amountNum)} 按 ${priceNum.toFixed(2)} 元算不足 1 手（100 股约 ¥${Math.round(priceNum * 100)}），请加大金额`
+          : '卖出数量为 0，请检查持仓或填写金额/股数',
+      )
     }
     if (side === 'sell' && positionQty > 0 && quantity > positionQty) {
       return setError(`卖出数量超过持仓（${positionQty} 股）`)
@@ -110,7 +163,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
       setReason('')
       setPlan('')
       setEmotion('冷静')
-      setManualQty('')
+      setQtyInput('')
+      setAmountInput('')
       window.setTimeout(() => setOk(null), 4000)
     } catch (err) {
       setError(err instanceof Error ? err.message : '提交失败')
@@ -123,9 +177,9 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
     <Card>
       <CardHeader
         title="交易复盘记录"
-        subtitle="买入价 / 仓位 / 逻辑归因，落库后可在复盘里被引用"
+        subtitle="买入价 / 金额 / 逻辑归因，落库后可在复盘里被引用"
         right={
-          <div className="flex rounded-lg border border-white/[0.08] bg-black/30 p-0.5 text-[11px]">
+          <div className="flex rounded-lg border border-line-2 bg-input p-0.5 text-[11px]">
             {(['buy', 'sell'] as Side[]).map((item) => (
               <button
                 key={item}
@@ -134,9 +188,9 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
                 className={`rounded-md px-2.5 py-1 transition ${
                   side === item
                     ? item === 'buy'
-                      ? 'bg-rose-500/20 text-rose-300'
-                      : 'bg-emerald-500/20 text-emerald-300'
-                    : 'text-neutral-500 hover:text-neutral-300'
+                      ? 'bg-up-soft text-up'
+                      : 'bg-down-soft text-down'
+                    : 'text-subtle hover:text-ink-2'
                 }`}
               >
                 {item === 'buy' ? '买入' : '卖出'}
@@ -179,7 +233,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
                 className={`${fieldClass} tnum pr-12`}
                 placeholder="0.00"
               />
-              <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-neutral-600">
+              <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-faint">
                 {latestClose ? `现价 ${latestClose.toFixed(2)}` : '—'}
               </span>
             </div>
@@ -214,84 +268,125 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
           </div>
         </div>
 
-        {/* 仓位：滑块 + 可用资金，自动折算成 100 股整数倍 */}
-        <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-[11px] text-neutral-500">
-              {side === 'buy' ? '仓位' : '卖出比例'}
-            </span>
-            <span className="tnum text-[12px] font-medium text-neutral-200">{pct}%</span>
+        {/* 金额 / 股数双向同步输入；滑块只是「快捷填金额」，不是唯一入口 */}
+        <div className="rounded-xl border border-line bg-soft p-3">
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className={labelClass} htmlFor="amount">
+                {side === 'buy' ? '买入金额' : '卖出金额'}
+              </label>
+              <div className="relative">
+                <input
+                  id="amount"
+                  value={qtyTyped != null ? (quantity > 0 && priceNum > 0 ? String(amount) : '') : amountInput}
+                  onChange={(event) => onAmountChange(event.target.value)}
+                  inputMode="decimal"
+                  className={`${fieldClass} tnum pr-8`}
+                  placeholder="0"
+                />
+                <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-faint">
+                  元
+                </span>
+              </div>
+            </div>
+            <div>
+              <label className={labelClass} htmlFor="qty">
+                股数{side === 'buy' ? '（100 股整数倍）' : '（可零股）'}
+              </label>
+              <div className="relative">
+                <input
+                  id="qty"
+                  value={qtyTyped != null ? qtyInput : qtyFromAmount > 0 ? String(qtyFromAmount) : ''}
+                  onChange={(event) => onQtyChange(event.target.value)}
+                  inputMode="numeric"
+                  className={`${fieldClass} tnum pr-8`}
+                  placeholder="0"
+                />
+                <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-faint">
+                  股
+                </span>
+              </div>
+            </div>
           </div>
-          <input
-            type="range"
-            min={5}
-            max={100}
-            step={5}
-            value={pct}
-            onChange={(event) => {
-              setPct(Number(event.target.value))
-              setManual(false)
-            }}
-            className="w-full"
-          />
 
-          <div className="mt-2.5 flex items-center justify-between gap-3">
+          <div className="mt-2 flex flex-wrap items-center gap-1">
+            {side === 'buy'
+              ? [10000, 20000, 50000].map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => applyAmount(value)}
+                    className="rounded border border-line-2 px-1.5 py-0.5 text-[10px] text-subtle transition hover:border-line-3 hover:text-ink"
+                  >
+                    {value / 10000} 万
+                  </button>
+                ))
+              : [50, 100].map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => applyPct(value)}
+                    className="rounded border border-line-2 px-1.5 py-0.5 text-[10px] text-subtle transition hover:border-line-3 hover:text-ink"
+                  >
+                    {value === 100 ? '全部' : '半仓'}
+                  </button>
+                ))}
+            <button
+              type="button"
+              onClick={() => applyAmount()}
+              className="rounded border border-line-2 px-1.5 py-0.5 text-[10px] text-subtle transition hover:border-line-3 hover:text-ink"
+            >
+              {side === 'buy' ? '全仓' : '全部'}
+            </button>
+            <span className="ml-auto tnum text-[10.5px] text-faint">
+              {quantity > 0 ? `${quantity} 股 × ${priceNum.toFixed(2)} = ${fmtMoney(amount)}` : '股数为 0'}
+            </span>
+          </div>
+
+          <div className="mt-2.5 flex items-center gap-2">
+            <span className="text-[10.5px] text-faint">
+              {side === 'buy' ? '占可用' : '占持仓'}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={sliderPct}
+              onChange={(event) => applyPct(Number(event.target.value))}
+              className="flex-1"
+            />
+            <span className="tnum w-9 text-right text-[11px] text-ink-2">{sliderPct}%</span>
+          </div>
+
+          <div className="mt-2 flex items-center justify-between gap-3 border-t border-line pt-2.5">
             {side === 'buy' ? (
-              <label className="flex flex-1 items-center gap-1.5 text-[11px] text-neutral-500">
+              <label className="flex flex-1 items-center gap-1.5 text-[11px] text-subtle">
                 可用资金
                 <input
                   value={capital}
                   onChange={(event) => setCapital(Number(event.target.value.replace(/[^\d]/g, '')) || 0)}
                   inputMode="numeric"
-                  className="tnum w-20 rounded border border-white/[0.08] bg-black/30 px-1.5 py-0.5 text-[11px] text-neutral-200 outline-none focus:border-rose-500/50"
+                  className="tnum w-20 rounded border border-line-2 bg-input px-1.5 py-0.5 text-[11px] text-ink outline-none focus:border-rose-500/50"
                 />
               </label>
             ) : (
-              <span className="text-[11px] text-neutral-500">
-                持仓 <span className="tnum text-neutral-300">{positionQty}</span> 股
+              <span className="text-[11px] text-subtle">
+                持仓 <span className="tnum text-ink-2">{positionQty}</span> 股
+                {positionQty > 0 ? (
+                  <span className="tnum text-faint"> · 市值 {fmtMoney(positionQty * priceNum)}</span>
+                ) : null}
               </span>
             )}
-
-            <button
-              type="button"
-              onClick={() => setManual((prev) => !prev)}
-              className={`rounded border px-1.5 py-0.5 text-[10px] transition ${
-                manual
-                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
-                  : 'border-white/[0.08] text-neutral-500 hover:text-neutral-300'
-              }`}
-            >
-              {manual ? '手动股数' : '自动折算'}
-            </button>
-          </div>
-
-          <div className="mt-2.5 flex items-center justify-between border-t border-white/[0.06] pt-2.5">
-            {manual ? (
-              <label className="flex items-center gap-1.5 text-[11px] text-neutral-500">
-                股数
-                <input
-                  value={manualQty}
-                  onChange={(event) => setManualQty(event.target.value.replace(/[^\d]/g, ''))}
-                  inputMode="numeric"
-                  className="tnum w-24 rounded border border-white/[0.08] bg-black/30 px-1.5 py-0.5 text-[11px] text-neutral-200 outline-none focus:border-rose-500/50"
-                  placeholder="100"
-                />
-              </label>
-            ) : (
-              <span className="text-[11px] text-neutral-500">
-                折算 <span className="tnum text-neutral-200">{quantity}</span> 股
-              </span>
-            )}
-            <span className="text-[11px] text-neutral-500">
-              金额 <span className="tnum text-neutral-200">{fmtMoney(amount)}</span>
+            <span className="text-[11px] text-subtle">
+              合计 <span className="tnum text-ink">{fmtMoney(amount)}</span>
             </span>
           </div>
 
-          {side === 'buy' && priceNum > 0 && quantity === 0 ? (
-            <p className="mt-2 text-[10.5px] leading-relaxed text-amber-400/80">
-              当前资金买不满 1 手（100 股约 ¥
-              {(priceNum * 100).toLocaleString('zh-CN', { maximumFractionDigits: 0 })}），
-              请提高仓位、加大可用资金，或切到「手动股数」。
+          {side === 'buy' && priceNum > 0 && amountNum > 0 && quantity === 0 ? (
+            <p className="mt-2 text-[10.5px] leading-relaxed text-warn">
+              {fmtMoney(amountNum)} 买不满 1 手（100 股约 ¥
+              {Math.round(priceNum * 100)}），请加大金额或改用别的标的。
             </p>
           ) : null}
         </div>
@@ -306,8 +401,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
                 onClick={() => toggleTag(preset)}
                 className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
                   tags.includes(preset)
-                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
-                    : 'border-white/[0.08] text-neutral-400 hover:border-white/20 hover:text-neutral-200'
+                    ? 'border-rose-500/40 bg-up-soft text-up'
+                    : 'border-line-2 text-muted hover:border-line-3 hover:text-ink'
                 }`}
               >
                 {preset}
@@ -341,8 +436,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
                   onClick={() => setEmotion(item)}
                   className={`rounded px-1.5 py-0.5 text-[11px] transition ${
                     emotion === item
-                      ? 'bg-amber-500/15 text-amber-300'
-                      : 'text-neutral-500 hover:text-neutral-300'
+                      ? 'bg-warn/15 text-warn'
+                      : 'text-subtle hover:text-ink-2'
                   }`}
                 >
                   {item}
@@ -365,12 +460,12 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
         </div>
 
         {error ? (
-          <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-300">
+          <div className="rounded-lg border border-rose-500/30 bg-up-soft px-3 py-2 text-[11.5px] text-up">
             {error}
           </div>
         ) : null}
         {ok ? (
-          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11.5px] text-emerald-300">
+          <div className="rounded-lg border border-emerald-500/30 bg-down-soft px-3 py-2 text-[11.5px] text-down">
             {ok}
           </div>
         ) : null}

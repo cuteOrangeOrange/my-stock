@@ -147,3 +147,59 @@ export interface StockName {
   symbol: string
   name: string
 }
+
+/** GET /api/analyze/{symbol} —— AI 行情诊断 */
+export interface DiagnoseLevel {
+  price: number | null
+  label: string
+  reason: string
+}
+
+export interface DiagnoseResult {
+  symbol: string
+  name: string | null
+  trade_date: string
+  trend: { label: string; strength: string; reasons: string[] }
+  levels: { support: DiagnoseLevel[]; resistance: DiagnoseLevel[] }
+  volume_price: { verdict: string; comment: string }
+  risk: string[]
+  watch: string[]
+  one_line: string
+  disclaimer: string
+}
+
+export interface DiagnoseMetrics {
+  bars: number
+  start_date: string
+  trade_date: string
+  close: number | null
+  pct_change: number | null
+  ma5: number | null
+  ma20: number | null
+  ma60: number | null
+  ret_20: number | null
+  high_20: number | null
+  low_20: number | null
+  volume_ratio: number | null
+  range_position_20: number | null
+  [key: string]: unknown
+}
+
+export interface DiagnoseResponse {
+  symbol: string
+  name: string | null
+  trade_date: string
+  bars: number
+  model: string
+  degraded: boolean
+  cached: boolean
+  created_at: string
+  metrics: DiagnoseMetrics
+  result: DiagnoseResult
+  meta?: {
+    error?: string | null
+    // 实际答话的端点：首选不可用时会是备用模型
+    provider?: string | null
+    fallback_used?: boolean
+  }
+}

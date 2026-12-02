@@ -1,9 +1,145 @@
 @import 'tailwindcss';
 
-@theme {
+/* ---------------------------------------------------------------------------
+ * 主题令牌
+ * 颜色只在下面两处定义：:root 是亮色（默认值），[data-theme='dark'] 覆盖成暗色。
+ * 组件里一律用语义 class（bg-panel / text-ink / border-line …），不再写死 hex，
+ * 这样切主题只需要改 <html data-theme>，不用重新生成 Tailwind class。
+ * ------------------------------------------------------------------------- */
+
+:root {
+  color-scheme: light;
+
+  --bg: #f4f5f7;
+  --panel: #ffffff;
+  --pop: #ffffff;
+  --panel-shine: rgba(255, 255, 255, 0.9);
+
+  --line: rgba(15, 23, 42, 0.08);
+  --line-2: rgba(15, 23, 42, 0.14);
+  --line-3: rgba(15, 23, 42, 0.26);
+
+  --soft: rgba(15, 23, 42, 0.025);
+  --soft-2: rgba(15, 23, 42, 0.045);
+  --hover: rgba(15, 23, 42, 0.05);
+  --active: rgba(15, 23, 42, 0.07);
+
+  --ink: #11151c;
+  --ink-2: #333b47;
+  --muted: #5b6472;
+  --subtle: #78828f;
+  --faint: #9aa4b1;
+
+  --input: #ffffff;
+
+  /* 红涨绿跌：亮底上必须用深一档，否则小号数字读不清 */
+  --up: #de1f45;
+  --down: #047857;
+  --up-soft: rgba(222, 31, 69, 0.1);
+  --down-soft: rgba(4, 120, 87, 0.12);
+
+  --warn: #b45309;
+  --info: #0369a1;
+
+  --accent: #f43f5e;
+
+  --chart-grid: rgba(15, 23, 42, 0.08);
+  --chart-axis: #7a8492;
+  --chart-cross: rgba(15, 23, 42, 0.22);
+  --ma5: #d97706;
+  --ma20: #0284c7;
+
+  --shadow: rgba(15, 23, 42, 0.18);
+  --overlay: rgba(15, 23, 42, 0.28);
+  --scroll: rgba(15, 23, 42, 0.2);
+  --scroll-hover: rgba(15, 23, 42, 0.32);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #08090b;
+  --panel: #0e1014;
+  --pop: #12141a;
+  --panel-shine: rgba(255, 255, 255, 0.04);
+
+  --line: rgba(255, 255, 255, 0.06);
+  --line-2: rgba(255, 255, 255, 0.1);
+  --line-3: rgba(255, 255, 255, 0.22);
+
+  --soft: rgba(255, 255, 255, 0.02);
+  --soft-2: rgba(255, 255, 255, 0.04);
+  --hover: rgba(255, 255, 255, 0.03);
+  --active: rgba(255, 255, 255, 0.06);
+
+  --ink: #f0f0f0;
+  --ink-2: #d4d4d4;
+  --muted: #a3a3a3;
+  --subtle: #8a8a8a;
+  --faint: #5c5c5c;
+
+  --input: rgba(0, 0, 0, 0.3);
+
+  --up: #fb7185;
+  --down: #34d399;
+  --up-soft: rgba(244, 63, 94, 0.13);
+  --down-soft: rgba(16, 185, 129, 0.13);
+
+  --warn: #fcd34d;
+  --info: #7dd3fc;
+
+  --accent: #f43f5e;
+
+  --chart-grid: rgba(255, 255, 255, 0.05);
+  --chart-axis: #6b7280;
+  --chart-cross: rgba(255, 255, 255, 0.18);
+  --ma5: #fbbf24;
+  --ma20: #38bdf8;
+
+  --shadow: rgba(0, 0, 0, 0.6);
+  --overlay: rgba(0, 0, 0, 0.52);
+  --scroll: #2a2d34;
+  --scroll-hover: #3b3f47;
+}
+
+/* 令牌 -> Tailwind 颜色：inline 让产出的是 var(--x) 本身，
+   所以运行时改 data-theme 立刻生效，不用重新编译 CSS */
+@theme inline {
   --font-sans:
     -apple-system, BlinkMacSystemFont, 'SF Pro SC', 'PingFang SC', 'Hiragino Sans GB',
     'Microsoft YaHei', system-ui, sans-serif;
+
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-pop: var(--pop);
+  --color-input: var(--input);
+
+  --color-overlay: var(--overlay);
+
+  --color-line: var(--line);
+  --color-line-2: var(--line-2);
+  --color-line-3: var(--line-3);
+
+  --color-soft: var(--soft);
+  --color-soft-2: var(--soft-2);
+  --color-hover: var(--hover);
+  --color-active: var(--active);
+
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-muted: var(--muted);
+  --color-subtle: var(--subtle);
+  --color-faint: var(--faint);
+
+  --color-up: var(--up);
+  --color-down: var(--down);
+  --color-up-soft: var(--up-soft);
+  --color-down-soft: var(--down-soft);
+
+  --color-warn: var(--warn);
+  --color-info: var(--info);
+  --color-ma5: var(--ma5);
+  --color-ma20: var(--ma20);
 }
 
 html,
@@ -14,10 +150,13 @@ body,
 
 body {
   margin: 0;
-  background: #08090b;
-  color: #e5e5e5;
+  background: var(--bg);
+  color: var(--ink);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+  transition:
+    background-color 0.18s ease,
+    color 0.18s ease;
 }
 
 /* 数字统一等宽，涨跌列不会跳动 */
@@ -34,19 +173,35 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #2a2d34;
+  background: var(--scroll);
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3b3f47;
+  background: var(--scroll-hover);
 }
 
 input[type='range'] {
-  accent-color: #f43f5e;
+  accent-color: var(--accent);
 }
 
-input,
-select,
-textarea {
-  color-scheme: dark;
+/* 诊断抽屉：从右侧滑入，避免生硬弹出 */
+@keyframes drawer-in {
+  from {
+    transform: translateX(28px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.drawer-panel {
+  animation: drawer-in 0.22s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer-panel {
+    animation: none;
+  }
 }

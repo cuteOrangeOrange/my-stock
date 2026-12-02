@@ -160,7 +160,7 @@ export function WatchlistTable({
                   }
                 }}
                 placeholder="600519 / 贵州茅台"
-                className="w-44 rounded-lg border border-white/[0.08] bg-black/30 px-2.5 py-1.5 text-[12px] text-neutral-200 outline-none placeholder:text-neutral-600 focus:border-rose-500/50"
+                className="w-44 rounded-lg border border-line-2 bg-input px-2.5 py-1.5 text-[12px] text-ink outline-none placeholder:text-faint focus:border-rose-500/50"
               />
               <button
                 type="button"
@@ -173,7 +173,7 @@ export function WatchlistTable({
             </div>
 
             {open ? (
-              <ul className="absolute right-0 top-[calc(100%+6px)] z-30 max-h-64 w-56 overflow-auto rounded-lg border border-white/10 bg-[#12141a] py-1 shadow-xl shadow-black/60">
+              <ul className="absolute right-0 top-[calc(100%+6px)] z-30 max-h-64 w-56 overflow-auto rounded-lg border border-line-2 bg-pop py-1 shadow-[0_16px_40px_-12px_var(--shadow)]">
                 {options.map((item, index) => (
                   <li key={item.symbol}>
                     <button
@@ -181,10 +181,10 @@ export function WatchlistTable({
                       onMouseEnter={() => setActive(index)}
                       onClick={() => void submit(item.symbol, item.name)}
                       className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left text-[12px] transition ${
-                        index === active ? 'bg-white/[0.08] text-neutral-100' : 'text-neutral-300'
+                        index === active ? 'bg-active text-ink' : 'text-ink-2'
                       }`}
                     >
-                      <span className="tnum text-neutral-400">{item.symbol}</span>
+                      <span className="tnum text-muted">{item.symbol}</span>
                       <span className="truncate">{item.name}</span>
                     </button>
                   </li>
@@ -193,7 +193,7 @@ export function WatchlistTable({
             ) : null}
 
             {!open && searching ? (
-              <div className="absolute right-0 top-[calc(100%+6px)] z-30 w-56 rounded-lg border border-white/10 bg-[#12141a] px-3 py-2 text-[11px] text-neutral-500 shadow-xl shadow-black/60">
+              <div className="absolute right-0 top-[calc(100%+6px)] z-30 w-56 rounded-lg border border-line-2 bg-pop px-3 py-2 text-[11px] text-subtle shadow-[0_16px_40px_-12px_var(--shadow)]">
                 检索中…首次会加载股票名称库，约需几秒
               </div>
             ) : null}
@@ -202,19 +202,20 @@ export function WatchlistTable({
       />
 
       {error ? (
-        <div className="border-b border-rose-500/20 bg-rose-500/10 px-5 py-2 text-[11px] text-rose-300">
+        <div className="border-b border-rose-500/20 bg-up-soft px-5 py-2 text-[11px] text-up">
           {error}
         </div>
       ) : null}
 
       {items.length === 0 ? (
-        <div className="px-5 py-10 text-center text-[12px] text-neutral-500">
+        <div className="px-5 py-10 text-center text-[12px] text-subtle">
           自选股为空，输入 6 位代码或股票名称添加（例如 600519 / 贵州茅台）
         </div>
       ) : (
-        <div className="max-h-[268px] overflow-auto">
+        /* 行高 45px，315 = 整 7 行：更多的滚动，但不会切出半行 */
+        <div className="max-h-[315px] overflow-auto">
           <table className="w-full border-collapse text-[12px]">
-            <thead className="sticky top-0 z-10 bg-[#0e1014] text-[11px] text-neutral-500">
+            <thead className="sticky top-0 z-10 bg-panel text-[11px] text-subtle">
               <tr className="[&>th]:whitespace-nowrap [&>th]:px-3 [&>th]:py-2 [&>th]:font-normal">
                 <th className="pl-5 text-left">代码 / 名称</th>
                 <th className="text-right">最新价</th>
@@ -236,8 +237,8 @@ export function WatchlistTable({
                   <tr
                     key={item.symbol}
                     onClick={() => onSelect(item.symbol)}
-                    className={`group cursor-pointer border-t border-white/[0.04] transition ${
-                      isActive ? 'bg-white/[0.06]' : 'hover:bg-white/[0.03]'
+                    className={`group cursor-pointer border-t border-line transition ${
+                      isActive ? 'bg-hover' : 'hover:bg-soft-2'
                     }`}
                   >
                     <td className="py-2 pl-5">
@@ -248,8 +249,8 @@ export function WatchlistTable({
                           }`}
                         />
                         <div className="leading-tight">
-                          <div className="tnum font-medium text-neutral-200">{item.symbol}</div>
-                          <div className="text-[10px] text-neutral-500">
+                          <div className="tnum font-medium text-ink">{item.symbol}</div>
+                          <div className="text-[10px] text-subtle">
                             {item.name ?? '未命名'}
                           </div>
                         </div>
@@ -259,9 +260,9 @@ export function WatchlistTable({
                       {!noData ? (
                         fmtPrice(row?.close)
                       ) : syncing ? (
-                        <span className="text-[11px] text-amber-300/90">拉取中…</span>
+                        <span className="text-[11px] text-warn/90">拉取中…</span>
                       ) : (
-                        <span className="text-[11px] text-neutral-600">无行情</span>
+                        <span className="text-[11px] text-faint">无行情</span>
                       )}
                     </td>
                     <td className="py-2 text-right">
@@ -274,10 +275,10 @@ export function WatchlistTable({
                     <td className={`tnum py-2 text-right ${trendColor(pct)}`}>
                       {row?.change == null ? '—' : fmtPrice(row.change)}
                     </td>
-                    <td className="tnum py-2 text-right text-neutral-400">
+                    <td className="tnum py-2 text-right text-muted">
                       {fmtVolume(row?.volume)}
                     </td>
-                    <td className="tnum py-2 text-right text-neutral-400">
+                    <td className="tnum py-2 text-right text-muted">
                       {fmtAmount(row?.amount)}
                     </td>
                     <td className="py-2 pr-4 text-right">
@@ -287,7 +288,7 @@ export function WatchlistTable({
                           event.stopPropagation()
                           void onRemove(item.symbol)
                         }}
-                        className="rounded px-1.5 py-0.5 text-[11px] text-neutral-600 opacity-0 transition group-hover:opacity-100 hover:bg-rose-500/10 hover:text-rose-400"
+                        className="rounded px-1.5 py-0.5 text-[11px] text-faint opacity-0 transition group-hover:opacity-100 hover:bg-up-soft hover:text-up"
                         title="移出自选股"
                       >
                         移除
