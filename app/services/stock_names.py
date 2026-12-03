@@ -8,8 +8,10 @@ akshare 的 `stock_info_a_code_name()` 一次返回全市场 5000+ 条代码/名
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import threading
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -175,6 +177,54 @@ def search(conn: sqlite3.Connection, query: str, limit: int = 10) -> list[dict[s
     return [
         {"symbol": symbol, "name": name, "market": "hk" if len(symbol) == 5 else "cn"}
         for symbol, name in items
+    ]
+
+
+#: 港股名后的投票权 / 人民币柜台等标记：小米集团-W、XX-SW、XX-R
+_NAME_SUFFIX = re.compile(r"[-－]?(?:SW|W|S|B|R|U|WR)$")
+
+
+def normalize_name(text: str) -> str:
+    """名称归一：全角转半角（小米集团－Ｗ → 小米集团-W）+ 去空格 + 大写。
+
+    券商截图里是半角 `-W`，库里存的是全角 `－Ｗ`，不归一化永远匹配不上。
+    """
+    cleaned = unicodedata.normalize("NFKC", str(text or ""))
+    return re.sub(r"\s+", "", cleaned).upper()
+
+
+def find_by_name(conn: sqlite3.Connection, name: str, limit: int = 5) -> list[dict[str, Any]]:
+    """按名称反查代码，给「截图里没读到代码、只读到名称」兜底。
+
+    两轮匹配：先全名精确（归一化后），再去掉 -W/-SW 这类后缀匹配。
+    名称库加港股通一共不到一万行，本地扫一遍是毫秒级，不值得为它建索引。
+    """
+    target = normalize_name(name)
+    if not target:
+        return []
+
+    rows = conn.execute("SELECT symbol, name FROM stock_name").fetchall()
+    rows += conn.execute("SELECT symbol, name FROM hk_connect").fetchall()
+
+    base = _NAME_SUFFIX.sub("", target)
+    exact: list[tuple[str, str]] = []
+    loose: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for symbol, raw_name in rows:
+        if symbol in seen:
+            continue
+        candidate = normalize_name(raw_name)
+        if candidate == target:
+            exact.append((symbol, raw_name))
+            seen.add(symbol)
+        elif base and _NAME_SUFFIX.sub("", candidate) == base:
+            loose.append((symbol, raw_name))
+            seen.add(symbol)
+
+    picked = exact + loose
+    return [
+        {"symbol": symbol, "name": raw_name, "market": "hk" if len(symbol) == 5 else "cn"}
+        for symbol, raw_name in picked[: max(1, limit)]
     ]
 
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ScreenshotImportResult, ScreenshotParseResponse, ScreenshotTrade } from '../types'
 import { api } from '../api'
-import { fmtMoney } from '../lib/format'
+import { fmtSigned, signedAmount } from '../lib/format'
 
 interface Props {
   onImported: (result: ScreenshotImportResult) => void
@@ -325,8 +325,9 @@ export function ScreenshotImport({ onImported }: Props) {
                   </span>
                   <span className="tnum ml-auto text-ink">{trade.price.toFixed(3)}</span>
                   <span className="tnum w-16 text-right text-subtle">{trade.quantity} 股</span>
+                  {/* 与交易记录同一口径：买入 +（钱花出去）、卖出 −（钱收回来） */}
                   <span className="tnum w-20 text-right text-ink-2">
-                    {fmtMoney(trade.price * trade.quantity)}
+                    {fmtSigned(signedAmount(trade.price * trade.quantity, trade.side))}
                   </span>
                   {duplicate ? (
                     <span className="shrink-0 rounded bg-soft-2 px-1 py-0.5 text-[10px] text-warn">

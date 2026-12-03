@@ -85,10 +85,27 @@ async def parse_image(
     except screenshot_service.ScreenshotError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # 截图里只读到名称、没读到代码时（港股 HK1810 这类很容易被模型漏掉），用名称反查兜底
+    if not result["symbol"] and result["name"]:
+        candidates = stock_names.find_by_name(conn, result["name"])
+        if candidates:
+            result["symbol"] = candidates[0]["symbol"]
+            if len(candidates) > 1:
+                others = "、".join(f"{item['symbol']} {item['name']}" for item in candidates[1:])
+                result["warnings"].append(
+                    f"名称「{result['name']}」匹配到多只，先按 {result['symbol']} 处理；"
+                    f"如果不对，可选：{others}"
+                )
+            else:
+                result["warnings"].append(
+                    f"截图里没读到代码，已按名称「{result['name']}」匹配到 {result['symbol']}"
+                )
+
     if not result["symbol"]:
+        suffix = f"名称「{result['name']}」也没在名称库里匹配到" if result["name"] else "也没读到股票名称"
         raise HTTPException(
             status_code=422,
-            detail="只识别到成交、没读到股票代码；请把顶部的股票名称/代码一起截进来",
+            detail=f"没读到股票代码，{suffix}；请把顶部的股票名称/代码一起截进来",
         )
 
     name = result["name"] or stock_names.lookup(conn, result["symbol"])

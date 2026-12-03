@@ -939,6 +939,79 @@ def test_parse_image_endpoint(client, monkeypatch):
     assert body["engine"] == "test(test-model)"
 
 
+def test_symbol_normalizes_hk_codes():
+    from app.services.screenshot import _symbol
+
+    assert _symbol("HK1810") == "01810"      # 同花顺港股标题栏写法
+    assert _symbol("1810.HK") == "01810"
+    assert _symbol("01810") == "01810"
+    assert _symbol("1810") == "01810"        # 4 位左补 0
+    assert _symbol("SH601985") == "601985"   # A 股 6 位原样
+    assert _symbol("601985") == "601985"
+    assert _symbol("") == ""
+    assert _symbol("HK") == ""
+
+
+def test_normalize_hk_amount_uses_hkd_not_cny_column():
+    from app.services.screenshot import normalize
+
+    raw = {
+        "symbol": "HK1810",
+        "name": "小米集团-W",
+        "trades": [
+            {"side": "买入", "trade_date": "2026-12-02", "trade_time": "10:23:11",
+             "price": 25.02, "quantity": 4400, "fee": 115.96, "amount": 93486.72},
+            {"side": "卖出", "trade_date": "2026-12-02", "trade_time": "09:49:14",
+             "price": 24.98, "quantity": 1800, "fee": 47.07, "amount": 38174.44},
+        ],
+    }
+    result = normalize(raw)
+
+    assert result["symbol"] == "01810"
+    assert len(result["trades"]) == 2
+    # 截图金额是人民币折算，入库统一成港币价 × 数量
+    assert result["trades"][-1]["amount"] == pytest.approx(25.02 * 4400, abs=0.01)
+    assert not any("不一致" in item for item in result["warnings"])   # 汇率差不算识别错误
+    assert any("人民币" in item for item in result["warnings"])        # 只给一条口径提示
+
+
+def test_parse_image_resolves_symbol_by_name(client, settings, monkeypatch):
+    """港股截图里代码读丢（代码列只有 HK1810）时，用名称反查补上。"""
+    from app.services import screenshot
+
+    conn = connect(settings.db_path)
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO stock_name (symbol, name, source, updated_at) VALUES (?, ?, ?, ?)",
+            ("01810", "小米集团－Ｗ", "akshare", "2026-12-03T00:00:00"),
+        )
+    conn.close()
+
+    payload = {
+        "symbol": "",
+        "name": "小米集团-W",
+        "trades": [{
+            "side": "buy", "trade_date": "2026-12-02", "trade_time": "10:23:11",
+            "price": 25.02, "quantity": 4400, "fee": 115.96,
+        }],
+    }
+
+    def fake_call(messages, settings):
+        return json.dumps(payload, ensure_ascii=False), _provider()
+
+    monkeypatch.setattr(screenshot, "call_llm_with_provider", fake_call)
+
+    response = client.post(
+        "/api/trades/parse-image",
+        files={"file": ("hk.png", b"\x89PNG\r\n\x1a\n fake", "image/png")},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["symbol"] == "01810"                       # 5 位 = 港股
+    assert body["name"] == "小米集团-W"
+    assert any("按名称" in item for item in body["warnings"])
+
+
 def test_parse_image_rejects_blank_screenshot(client, monkeypatch):
     from app.services import screenshot
 

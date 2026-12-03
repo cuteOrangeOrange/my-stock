@@ -31,7 +31,7 @@ PROMPT = """这是券商 App 的成交记录 / 交割单截图（可能上方还
 严格输出 JSON，不要 markdown 代码块，不要任何解释文字：
 
 {
-  "symbol": "6 位股票代码，识别不到就给空字符串",
+  "symbol": "A 股 6 位数字（601985）；港股 5 位数字（01810）；识别不到就给空字符串",
   "name": "股票名称，识别不到就给空字符串",
   "trades": [
     {
@@ -53,7 +53,11 @@ PROMPT = """这是券商 App 的成交记录 / 交割单截图（可能上方还
 4. amount 取「金额」列的原值；没有就填 price × quantity。
 5. 一条成交输出一个对象，即使同一天有多笔也要全部列出，不要合并、不要合计。
 6. 日期写成 YYYY-MM-DD；截图里只有月日、年份从分组标题（如「2026-11-17 建仓」）推断。
-7. 一笔都没识别出来时，trades 返回空数组。"""
+7. 一笔都没识别出来时，trades 返回空数组。
+8. 代码优先看顶部标题栏。港股常写成 HK1810 / 1810.HK / 01810，一律输出 5 位数字并左补 0（HK1810 → 01810）；
+   A 股（沪 60xxxx / 深 00xxxx、30xxxx）原样输出 6 位。不要把港股写成 6 位或带 HK 前缀。
+9. name 原样保留（如「小米集团-W」），不要翻译、不要去掉 -W / -SW 这类标记。
+10. 港股 App 的「建仓 / 清仓」分组标题只是持仓周期的分隔线，不是成交，别当成一笔。"""
 
 
 class ScreenshotError(RuntimeError):
@@ -121,8 +125,23 @@ def _time(value: Any) -> str | None:
 
 
 def _symbol(value: Any) -> str:
-    digits = re.sub(r"\D", "", str(value or ""))
-    return digits[:6] if len(digits) >= 6 else ""
+    """代码归一：A 股 6 位原样，港股一律 5 位（HK1810 / 1810.HK / 1810 → 01810）。
+
+    位数就是市场：6 位 = A 股，5 位 = 港股（见 app/markets.py）。
+    """
+    text = str(value or "").strip()
+    digits = re.sub(r"\D", "", text)
+    if not digits:
+        return ""
+    if "HK" in text.upper():                       # 显式港股标记，优先于位数
+        return digits[-5:].zfill(5) if len(digits) <= 5 else digits[:5]
+    if len(digits) >= 6:
+        return digits[:6]
+    if len(digits) == 5:
+        return digits
+    if len(digits) == 4:
+        return digits.zfill(5)
+    return ""
 
 
 def normalize(raw: dict[str, Any]) -> dict[str, Any]:
@@ -130,6 +149,10 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
     warnings: list[str] = []
     trades: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
+
+    symbol = _symbol(raw.get("symbol"))
+    is_hk = len(symbol) == 5
+    hk_amount_converted = False
 
     rows = raw.get("trades")
     if not isinstance(rows, list):
@@ -163,7 +186,14 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
 
         amount = _num(row.get("amount"))
         computed = round(price * quantity, 2)
-        if amount is None:
+        if is_hk:
+            # 港股通交割单的「金额」列是人民币折算（截图里 25.02×4400=110,088 港币，
+            # 金额列写 93,486.72，比值就是汇率），和港币价×数量必然不等。
+            # 库里的成本和盈亏都按港币算，所以统一用成交价×数量，不当成识别错误。
+            if amount is not None and abs(amount - computed) > max(1.0, computed * 0.01):
+                hk_amount_converted = True
+            amount = computed
+        elif amount is None:
             amount = computed
         elif abs(amount - computed) > max(1.0, computed * 0.01):
             warnings.append(
@@ -193,8 +223,15 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
     # 按成交时间正序，导入后与券商流水顺序一致
     trades.sort(key=lambda item: (item["trade_date"], item["trade_time"] or ""))
 
+    if hk_amount_converted:
+        warnings.insert(
+            0,
+            "港股通交割单的「金额 / 费用」是人民币折算，价格是港币；"
+            "这里按 港币成交价 × 数量 记金额，费用原样保留，所以成本和盈亏都是港币口径",
+        )
+
     return {
-        "symbol": _symbol(raw.get("symbol")),
+        "symbol": symbol,
         "name": str(raw.get("name") or "").strip(),
         "trades": trades,
         "warnings": warnings,
