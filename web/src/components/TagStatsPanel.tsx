@@ -63,8 +63,9 @@ function Row({ item }: { item: TagScore }) {
       </div>
       <div className="tnum text-right text-[12px] text-ink">{pct(winRate)}</div>
       <div className="tnum text-right text-[12px] text-ink-2">{ratio(item.payoff_ratio)}</div>
-      <div className={`tnum text-right text-[12px] ${trendColor(item.total_pnl)}`}>
-        {money(item.total_pnl)}
+      <div className={`tnum text-right text-[12px] ${pending ? 'text-faint' : trendColor(item.total_pnl)}`}>
+        {/* 全是持仓时 total_pnl 恒为 0，写 0 会被看成「不赚不亏」 */}
+        {pending ? '—' : money(item.total_pnl)}
       </div>
       <div className="tnum text-right text-[10.5px] text-faint">
         {pending ? `${item.buy_count} 买` : `${item.buy_count}买/${item.closed_count}平`}
@@ -91,7 +92,14 @@ export function TagStatsPanel({ stats, loading }: Props) {
               } · FIFO 归因 · 含手续费`
         }
         right={
-          <span className="text-[10px] text-faint">平仓 {overview?.closed_count ?? 0} 次</span>
+          <span
+            className="text-[10px] text-faint"
+            title={`账户已平仓 ${
+              overview?.closed_count ?? 0
+            } 次，其中买入时打了标签、能归因到战法的 ${overview?.tagged_closed_count ?? 0} 次`}
+          >
+            归因 {overview?.tagged_closed_count ?? 0}/{overview?.closed_count ?? 0} 次平仓
+          </span>
         }
       />
 

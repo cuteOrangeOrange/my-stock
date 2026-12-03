@@ -220,6 +220,7 @@ export interface TagStats {
     tag_coverage: number | null
     tag_count: number
     closed_count: number
+    tagged_closed_count: number
   }
   tags: TagScore[]
   untagged: TagScore | null

@@ -49,7 +49,8 @@ def _print_table(result: dict, *, dump_untagged: bool) -> None:
     print(
         f"按买入标签复盘  区间 {result['range']['start'] or '全部'} ~ {result['range']['end'] or '全部'}"
         f"  |  买入 {overview['buy_count']} 笔，其中打了标签 {overview['tagged_buy_count']} 笔"
-        f"（覆盖 {_pct(overview['tag_coverage'])}），平仓 {overview['closed_count']} 次"
+        f"（覆盖 {_pct(overview['tag_coverage'])}），"
+        f"平仓 {overview['closed_count']} 次、可归因 {overview.get('tagged_closed_count', 0)} 次"
     )
     if not tags:
         print("\n还没有任何带标签的买入，去表单里勾「买入逻辑归因」后再回来看。")

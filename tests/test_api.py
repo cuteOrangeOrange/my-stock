@@ -1099,6 +1099,9 @@ def test_tag_stats_endpoint_and_untagged_group(client, settings):
     assert body["overview"]["buy_count"] == 1
     assert body["overview"]["tagged_buy_count"] == 0
     assert body["overview"]["tag_coverage"] == 0.0
+    # 账户平了 1 笔，但这笔的买入没打标签，所以可归因 0 次
+    assert body["overview"]["closed_count"] == 1
+    assert body["overview"]["tagged_closed_count"] == 0
     assert body["tags"] == []
     untagged = body["untagged"]
     assert untagged["tag"] == "未打标签"

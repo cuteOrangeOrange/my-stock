@@ -237,6 +237,10 @@ def summarize(conn: sqlite3.Connection, start: str | None = None, end: str | Non
             "tag_count": len(tags),
             # 平仓次数（按卖出笔数去重，不是「卖出×标签」的组合数）
             "closed_count": len({item["sell_id"] for item in closed}),
+            # 其中买入了标签、能归因到某个战法的卖出笔数
+            "tagged_closed_count": len(
+                {item["sell_id"] for item in closed if item["tags"]}
+            ),
         },
         "tags": tags,
         "untagged": untagged,
