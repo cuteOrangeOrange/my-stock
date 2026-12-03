@@ -185,6 +185,46 @@ export interface TradeStats {
   monthly_pnl: { month: string; pnl: number }[]
 }
 
+/** GET /api/trades/tag-stats：一种买入战法的战绩 */
+export interface TagScore {
+  tag: string
+  buy_count: number
+  closed_count: number
+  wins: number
+  losses: number
+  win_rate: number | null
+  total_pnl: number
+  avg_pnl: number | null
+  avg_pnl_pct: number | null
+  avg_win: number | null
+  avg_loss: number | null
+  /** 平均赚 / 平均亏 */
+  payoff_ratio: number | null
+  /** 总赚 / 总亏 */
+  profit_factor: number | null
+  best: number | null
+  worst: number | null
+  avg_hold_days: number | null
+  small_sample: boolean
+  last_sell_date: string | null
+  open_count: number
+  open_cost: number
+}
+
+export interface TagStats {
+  range: { start: string | null; end: string | null }
+  params: { min_sample: number; note: string }
+  overview: {
+    buy_count: number
+    tagged_buy_count: number
+    tag_coverage: number | null
+    tag_count: number
+    closed_count: number
+  }
+  tags: TagScore[]
+  untagged: TagScore | null
+}
+
 /** POST /api/quotes/sync 的单只结果 */
 export interface SyncItem {
   symbol: string

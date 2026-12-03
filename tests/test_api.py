@@ -1028,6 +1028,85 @@ def test_parse_image_rejects_blank_screenshot(client, monkeypatch):
     assert "成交" in response.json()["detail"]
 
 
+def _insert_trade(conn, *, symbol, side, day, price, quantity, tags=(), fee=0.0, time=None):
+    with conn:
+        conn.execute(
+            """INSERT INTO trade_log (symbol, name, side, trade_date, trade_time, price,
+               quantity, fee, tags, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (symbol, symbol, side, day, time, price, quantity, fee,
+             json.dumps(list(tags), ensure_ascii=False), "2026-01-01T00:00:00", "2026-01-01T00:00:00"),
+        )
+
+
+def test_tag_stats_attributes_pnl_to_buy_side_tags(settings):
+    """FIFO 把盈亏按成本比例摊回买入批次，再按买入标签归因。"""
+    from app.services import tag_stats
+
+    seed_bars(settings.db_path)
+    conn = connect(settings.db_path)
+    _insert_trade(conn, symbol="600519", side="buy", day="2026-01-05", price=10, quantity=100, tags=["突破买入"])
+    _insert_trade(conn, symbol="600519", side="buy", day="2026-01-06", price=12, quantity=100, tags=["回踩支撑"])
+    _insert_trade(conn, symbol="600519", side="sell", day="2026-01-07", price=13, quantity=150)
+    result = tag_stats.summarize(conn)
+    conn.close()
+
+    by_tag = {item["tag"]: item for item in result["tags"]}
+    assert by_tag["突破买入"]["closed_count"] == 1
+    assert by_tag["突破买入"]["wins"] == 1
+    assert by_tag["突破买入"]["win_rate"] == 1.0
+    assert by_tag["突破买入"]["total_pnl"] == pytest.approx(300.0)
+    assert by_tag["突破买入"]["open_count"] == 0
+    # 回踩支撑那笔被卖了 50 股，剩 50 股还在手上
+    assert by_tag["回踩支撑"]["total_pnl"] == pytest.approx(50.0)
+    assert by_tag["回踩支撑"]["open_count"] == 1
+    assert by_tag["回踩支撑"]["open_cost"] == pytest.approx(600.0)
+    # 卖出时没打标签 → 归因只认买入侧
+    assert result["overview"]["closed_count"] == 1
+    assert result["overview"]["tagged_buy_count"] == 2
+
+
+def test_tag_stats_multi_tag_counts_once_per_sell(settings):
+    """一笔买入带两个标签：两个战法各记一次；同一笔卖出只算 1 次平仓。"""
+    from app.services import tag_stats
+
+    seed_bars(settings.db_path)
+    conn = connect(settings.db_path)
+    _insert_trade(conn, symbol="600519", side="buy", day="2026-01-05", price=10, quantity=50, tags=["放量突破", "跟随趋势"])
+    _insert_trade(conn, symbol="600519", side="buy", day="2026-01-05", price=10, quantity=50, tags=["放量突破"])
+    _insert_trade(conn, symbol="600519", side="sell", day="2026-01-06", price=11, quantity=100)
+    result = tag_stats.summarize(conn)
+    conn.close()
+
+    by_tag = {item["tag"]: item for item in result["tags"]}
+    # 两个买入批次都被同一笔卖出平掉，但只算 1 次平仓
+    assert by_tag["放量突破"]["closed_count"] == 1
+    assert by_tag["放量突破"]["total_pnl"] == pytest.approx(100.0)
+    assert by_tag["跟随趋势"]["closed_count"] == 1
+    assert by_tag["跟随趋势"]["total_pnl"] == pytest.approx(50.0)
+    assert result["overview"]["closed_count"] == 1
+    # 未打标签那组不存在（全部有标签）
+    assert result["untagged"] is None
+
+
+def test_tag_stats_endpoint_and_untagged_group(client, settings):
+    conn = connect(settings.db_path)
+    _insert_trade(conn, symbol="600519", side="buy", day="2026-01-05", price=10, quantity=100)
+    _insert_trade(conn, symbol="600519", side="sell", day="2026-01-06", price=9, quantity=100)
+    conn.close()
+
+    body = client.get("/api/trades/tag-stats").json()
+    assert body["overview"]["buy_count"] == 1
+    assert body["overview"]["tagged_buy_count"] == 0
+    assert body["overview"]["tag_coverage"] == 0.0
+    assert body["tags"] == []
+    untagged = body["untagged"]
+    assert untagged["tag"] == "未打标签"
+    assert untagged["closed_count"] == 1
+    assert untagged["losses"] == 1
+    assert untagged["total_pnl"] == pytest.approx(-100.0)
+
+
 def test_import_trades_writes_rows_and_watchlist(client):
     payload = {
         "symbol": "601985",

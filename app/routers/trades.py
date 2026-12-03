@@ -21,7 +21,7 @@ from app.config import Settings
 from app.deps import get_conn, get_settings, require_token
 from app.schemas import ScreenshotImport, TradeCreate, TradeOut, TradeUpdate
 from app.services import screenshot as screenshot_service
-from app.services import analytics, stock_names, trades as trade_service
+from app.services import analytics, stock_names, tag_stats, trades as trade_service
 
 router = APIRouter(prefix="/api/trades", tags=["trades"])
 
@@ -35,6 +35,15 @@ def get_stats(
     end: str | None = Query(default=None, description="YYYY-MM-DD，含"),
 ) -> dict[str, Any]:
     return analytics.summarize(conn, start=start, end=end)
+
+
+@router.get("/tag-stats", summary="按买入逻辑标签统计胜率与盈亏比")
+def get_tag_stats(
+    conn: Annotated[sqlite3.Connection, Depends(get_conn)],
+    start: str | None = Query(default=None, description="YYYY-MM-DD，含"),
+    end: str | None = Query(default=None, description="YYYY-MM-DD，含"),
+) -> dict[str, Any]:
+    return tag_stats.summarize(conn, start=start, end=end)
 
 
 @router.post(

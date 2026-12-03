@@ -35,15 +35,18 @@ my-stock/
 │       ├── quotes.py            # K 线查询、MA、快照
 │       ├── trades.py            # 交易日志 CRUD、自选股
 │       ├── analytics.py         # FIFO 配对、胜率、持仓
+│       ├── tag_stats.py         # 按买入标签归因的战法战绩（带标签 FIFO）
 │       ├── review.py            # Prompt、模型调用、JSON 兜底、降级
 │       ├── feishu.py            # 卡片、签名、重试
 │       ├── market_sync.py       # 复用采集器做同步
+│       ├── signals.py           # MA5×MA20 战法信号与回测
 │       └── jobs.py              # 收盘任务编排
+├── scripts/tag_report.py        # 战法战绩 CLI 报告（表格 / JSON / CSV）
 ├── web/                         # React + Vite + Tailwind 看板
 │   ├── src/components/          # 行情表 / K 线 / 录入表单 / 交易流水 / 统计
 │   ├── src/api.ts               # 后端客户端（含错误归一化）
 │   └── vite.config.ts           # /api 代理到 127.0.0.1:8000
-├── tests/test_api.py            # 30 项集成测试
+├── tests/test_api.py            # 71 项集成测试
 ├── requirements.txt
 └── .env.example
 ```
@@ -91,6 +94,7 @@ python test_fetch_a_share_daily.py
 | PATCH | `/api/trades/{id}` | 局部更新 |
 | DELETE | `/api/trades/{id}` | 软删除（保留审计痕迹） |
 | GET | `/api/trades/stats` | FIFO 已实现盈亏、胜率、持仓、月度分布 |
+| GET | `/api/trades/tag-stats` | 按「买入逻辑标签」分组的战法战绩（次数/胜率/盈亏比） |
 | GET/POST | `/api/watchlist` | 自选股列表 / 添加（POST 是 upsert，可带 name） |
 | DELETE | `/api/watchlist/{symbol}` | 移除 |
 | GET | `/api/stocks/search` | 按中文名或代码/前缀搜股票（A 股 6 位 / 港股 5 位），给加自选的联想用 |
@@ -345,6 +349,39 @@ curl "localhost:8000/api/quotes/002379?limit=250&signal=ma_cross&fast=5&slow=20"
 - 缩放到「3 年 / 全部」时每根只有 1~2px，标签会糊成一团，所以按槽宽自适应：够宽才画字母，太窄只留彩色圆点，细节靠悬停浮层（浮层里会多一行 `B MA5上穿MA20` 徽标）；
 - 图例右侧按钮显示 `MA5 × MA20 胜率 46.1%（12/26 笔）`，点一下隐藏 / 显示，`title` 里是完整统计（信号数、平均每笔、策略累计、买入持有、区间）。
 
+## 按买入标签复盘：哪种战法真的赚钱
+
+`trade_log.tags` 里的「突破买入 / 回踩支撑 / 超跌反弹 / 放量突破 / 消息驱动 / 跟随趋势」不只是记账备注，`app/services/tag_stats.py` 会把这些标签接上 FIFO 平仓结果，算出**每种战法**的总交易次数、胜率、盈亏比。
+
+```bash
+# CLI 报告（终端表格；--json / --csv 出结构化；--hide-untagged 只看打了标签的）
+<venv>/python scripts/tag_report.py
+<venv>/python scripts/tag_report.py --start 2026-01-01 --end 2026-12-31 --csv tag-stats.csv
+
+# 接口（前端左栏「战法胜率」面板就是这个）
+curl "localhost:8000/api/trades/tag-stats?start=2026-01-01&end=2026-12-31"
+# -> {"overview":{"buy_count":18,"tagged_buy_count":4,"tag_coverage":0.2222,
+#                 "tag_count":4,"closed_count":8},
+#     "tags":[{"tag":"超跌反弹","buy_count":2,"closed_count":0,"win_rate":null,
+#              "payoff_ratio":null,"total_pnl":0,"open_count":2,"open_cost":...,
+#              "small_sample":true, ...}],
+#     "untagged":{...}}
+```
+
+为什么要另写一个统计器，而不是复用 `/api/trades/stats`：`analytics.fifo_match()` 配完对就把买入批次丢了，事后没法回答「这笔赚的钱是哪个战法赚的」。所以 `tag_stats.py` 里另起一套 FIFO，**让每个买入批次随身带着买入时的 `tags`**，卖出时逐股结算，再把盈亏摊回对应的买入批次。
+
+口径（返回的 `params.note` 和面板页脚都写着，避免看错数）：
+
+- 只按**买入侧**标签归因，卖出时才勾的标签不参与 —— 战法是「为什么买」，不是「为什么卖」；
+- 一笔卖出平掉多个买入批次时，按「卖出 × 标签」合并，**算 1 次平仓**，不会因为拆成三批就变成三笔交易；
+- 一笔买入勾了多个标签，会在多个战法里**各算一次**（每个战法都该为这笔交易负责），所以**各标签盈亏相加 ≠ 账户总盈亏**；
+- 未平仓只计笔数与成本，不进胜率；平仓次数 < 5 标 `small_sample`，面板整行压暗，胜率只能当参考；
+- 盈亏口径是 `卖出收入 − 卖出分摊手续费 − 买入成本`，逐股结算不按成本占比分收入 —— 这条是被测试抓出来的：100 股 @10 + 50 股 @12 卖 150 股 @13，按占比分摊会把便宜批次算成 +218.75，逐股结算才是正确的 +300。
+
+指标字段：`win_rate`、`payoff_ratio`（平均赚 ÷ 平均亏）、`profit_factor`（总赚 ÷ 总亏）、`total_pnl`、`avg_pnl`、`avg_pnl_pct`、`avg_win`/`avg_loss`、`best`/`worst`、`avg_hold_days`、`open_count`/`open_cost`。
+
+前端 `web/src/components/TagStatsPanel.tsx` 在左栏「近 30 天表现」下面：每行一个战法，胜率格子里带一条胜率条（≥50% 红、<50% 绿，跟红涨绿跌一致），鼠标准星 `title` 上是完整明细；头部显示标签覆盖率（「标签覆盖 21/35 笔买入（60%）」）——覆盖率低的时候数字没有说服力，这一点必须让人一眼看到。没有平仓交易时显示「待平仓」，不显示 0%。
+
 ## AI 行情诊断
 
 K 线卡片右上角（价格旁边）的 **AI 诊断** 按钮，点开是右侧抽屉。
@@ -482,6 +519,7 @@ npm run build   # 类型检查 + 生产构建（dist/）
 - **真链路 e2e**（本地假 LLM + 假 webhook，真实 HTTP 请求）：24 项断言全过，含卡片标题/内容、Prompt 结构、复盘回查、重复执行跳过。
 - **真实数据**：`600519`、`000001` 各 706 行（2024-01-02 ~ 2026-12-02）；`--full` 重拉后行数不变；前复权独立口径 6055 行。
 - **交易日历**：2026-12-02 开市、12-05 周六休市、10-01 国庆休市，判断正确并缓存。
+- **战法战绩**：`tag-stats` 3 条用例（多批次逐股结算 +300 而非按占比 218.75、一笔卖出跨标签只算 1 次平仓、未打标签组与空态）全绿，共 71 项；真实库实跑 `覆盖 4/18 笔（22.2%）、平仓 8 次`，CLI 与面板数字一致；用合成演示库截了面板图核对列宽、胜率条、小样本压暗。
 - **看板**：`tsc --noEmit` + `vite build` 通过；无头 Chrome 在 1600×1150 与 1280×900 两档宽度真实渲染截图核对；经 Vite 代理实测 POST 建单（201）→ 列表出现 → DELETE（204）→ 列表消失。
 
 ## 踩过的坑

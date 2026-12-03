@@ -5,6 +5,7 @@ import type {
   SignalPoint,
   SignalStats,
   SnapshotRow,
+  TagStats,
   Trade,
   TradeStats,
   WatchItem,
@@ -16,6 +17,7 @@ import { CandleChart } from './components/CandleChart'
 import { TradeForm } from './components/TradeForm'
 import { TradeLog } from './components/TradeLog'
 import { StatsPanel } from './components/StatsPanel'
+import { TagStatsPanel } from './components/TagStatsPanel'
 import { DiagnoseDrawer } from './components/DiagnoseDrawer'
 import { todayISO } from './lib/format'
 import { useTheme } from './hooks/useTheme'
@@ -35,6 +37,8 @@ export default function App() {
   const [tradeTotal, setTradeTotal] = useState(0)
   const [tradeLimit, setTradeLimit] = useState(50)
   const [stats, setStats] = useState<TradeStats | null>(null)
+  /** 按买入标签拆的战法战绩 */
+  const [tagStats, setTagStats] = useState<TagStats | null>(null)
   const [status, setStatus] = useState<'loading' | 'online' | 'offline'>('loading')
   const [banner, setBanner] = useState<string | null>(null)
   const [chartLoading, setChartLoading] = useState(false)
@@ -56,13 +60,15 @@ export default function App() {
 
   // 不再只拉「今天」：默认最近 50 笔，按日期倒序，面板里按天分组展示
   const loadTrades = useCallback(async () => {
-    const [list, stat] = await Promise.all([
+    const [list, stat, byTag] = await Promise.all([
       api.trades(undefined, undefined, tradeLimit),
       api.stats(undefined, today),
+      api.tagStats(),
     ])
     setTrades(list.items)
     setTradeTotal(list.total)
     setStats(stat)
+    setTagStats(byTag)
   }, [today, tradeLimit])
 
   const lastAutoSync = useRef(0)
@@ -362,6 +368,7 @@ export default function App() {
               }}
             />
             <StatsPanel stats={stats} />
+            <TagStatsPanel stats={tagStats} loading={refreshing} />
           </section>
 
           {/* 右：交易复盘记录 */}

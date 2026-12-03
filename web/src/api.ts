@@ -8,6 +8,7 @@ import type {
   SnapshotRow,
   StockName,
   SyncResult,
+  TagStats,
   TradeCreate,
   TradeList,
   TradeStats,
@@ -223,6 +224,14 @@ export const api = {
     request<Trade>('/api/trades', { method: 'POST', body: JSON.stringify(payload) }),
 
   deleteTrade: (id: number) => request<void>(`/api/trades/${id}`, { method: 'DELETE' }),
+
+  tagStats: (start?: string, end?: string) => {
+    const query = new URLSearchParams()
+    if (start) query.set('start', start)
+    if (end) query.set('end', end)
+    const suffix = query.toString() ? `?${query}` : ''
+    return request<TagStats>(`/api/trades/tag-stats${suffix}`)
+  },
 
   stats: (start?: string, end?: string) => {
     const query = new URLSearchParams()
