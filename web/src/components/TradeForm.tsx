@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { Position, Side, SnapshotRow, Trade, WatchItem } from '../types'
+import type { Position, ScreenshotImportResult, Side, SnapshotRow, Trade, WatchItem } from '../types'
 import { api } from '../api'
 import { fmtMoney, todayISO } from '../lib/format'
 import { Card, CardHeader } from './ui'
+import { ScreenshotImport } from './ScreenshotImport'
 
 interface Props {
   watchlist: WatchItem[]
@@ -10,6 +11,7 @@ interface Props {
   rows: SnapshotRow[]
   positions: Position[]
   onCreated: (trade: Trade) => void
+  onImported: (result: ScreenshotImportResult) => void
 }
 
 const REASON_PRESETS = ['突破买入', '回踩支撑', '超跌反弹', '放量突破', '消息驱动', '跟随趋势']
@@ -20,7 +22,7 @@ const fieldClass =
   'w-full rounded-lg border border-line-2 bg-input px-2.5 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/10'
 const labelClass = 'mb-1.5 block text-[11px] text-subtle'
 
-export function TradeForm({ watchlist, selected, rows, positions, onCreated }: Props) {
+export function TradeForm({ watchlist, selected, rows, positions, onCreated, onImported }: Props) {
   const [symbol, setSymbol] = useState(selected ?? '')
   const [side, setSide] = useState<Side>('buy')
   const [price, setPrice] = useState('')
@@ -201,6 +203,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated }: P
       />
 
       <form onSubmit={handleSubmit} className="space-y-3.5 px-5 py-4">
+        <ScreenshotImport onImported={onImported} />
+
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label className={labelClass} htmlFor="symbol">

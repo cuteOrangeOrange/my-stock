@@ -41,13 +41,12 @@ def _is_stale(conn: sqlite3.Connection, ttl_days: int = TTL_DAYS) -> bool:
     return datetime.now() - latest > timedelta(days=ttl_days)
 
 
-def refresh(conn: sqlite3.Connection) -> int:
-    """从 akshare 拉全量代码/名称并覆盖写入；返回库内总条数。"""
+def _refresh_a_share(conn: sqlite3.Connection) -> int:
     import akshare as ak
 
     frame = ak.stock_info_a_code_name()
     if frame is None or frame.empty:
-        raise RuntimeError("akshare 返回空的股票名称列表")
+        raise RuntimeError("akshare 返回空的 A 股名称列表")
 
     code_col = "code" if "code" in frame.columns else frame.columns[0]
     name_col = "name" if "name" in frame.columns else frame.columns[1]
@@ -65,7 +64,50 @@ def refresh(conn: sqlite3.Connection) -> int:
             "INSERT OR REPLACE INTO stock_name (symbol, name, source, updated_at) VALUES (?, ?, 'akshare', ?)",
             rows,
         )
-    logger.info("股票名称库已刷新：%d 条", len(rows))
+    return len(rows)
+
+
+def _refresh_hk(conn: sqlite3.Connection) -> int:
+    """港股名称：新浪全市场快照（约 2800 只，翻 99 页，20~30 秒）。
+
+    东财的港股快照同样吃 push2 限流，所以走新浪。
+    """
+    import akshare as ak
+
+    frame = ak.stock_hk_spot_sina()
+    if frame is None or frame.empty:
+        raise RuntimeError("akshare 返回空的港股名称列表")
+
+    code_col = "代码" if "代码" in frame.columns else frame.columns[1]
+    name_col = "中文名称" if "中文名称" in frame.columns else frame.columns[2]
+    now = _now()
+
+    rows: list[tuple[str, str, str]] = []
+    for code, name in zip(frame[code_col].tolist(), frame[name_col].tolist()):
+        digits = "".join(ch for ch in str(code) if ch.isdigit())
+        label = str(name).strip()
+        if len(digits) == 5 and label:      # 港股 5 位，左补 0 已由源侧保证
+            rows.append((digits.zfill(5), label, now))
+
+    with conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO stock_name (symbol, name, source, updated_at) VALUES (?, ?, 'akshare-hk', ?)",
+            rows,
+        )
+    return len(rows)
+
+
+def refresh(conn: sqlite3.Connection) -> int:
+    """从 akshare 拉全量代码/名称并覆盖写入；返回库内总条数。
+
+    A 股与港股分开抓、分开兜底：一边挂了不该让另一边白抓一次。
+    """
+    for label, func in (("A 股", _refresh_a_share), ("港股", _refresh_hk)):
+        try:
+            written = func(conn)
+            logger.info("%s名称库已刷新：%d 条", label, written)
+        except Exception as exc:  # noqa: BLE001 - 单个市场失败不影响另一个
+            logger.warning("%s名称库刷新失败: %s", label, exc)
     return count(conn)
 
 
@@ -106,7 +148,34 @@ def search(conn: sqlite3.Connection, query: str, limit: int = 10) -> list[dict[s
         rows.sort(key=lambda row: (not row[1].startswith(text), len(row[1]), row[0]))
         rows = rows[:limit]
 
-    return [{"symbol": row[0], "name": row[1]} for row in rows]
+    items = [(row[0], row[1]) for row in rows]
+
+    # 港股通名单单独存一张表（不依赖港股名称库有没有抓成功），这里并进来一起搜：
+    # 名单里的票一定是能买的，命中优先级排在名称库之后、去重即可。
+    seen = {symbol for symbol, _ in items}
+    if len(items) < limit:
+        if text.isdigit():
+            extra = conn.execute(
+                "SELECT symbol, name FROM hk_connect WHERE symbol LIKE ? ORDER BY symbol LIMIT ?",
+                (f"{text}%", limit),
+            ).fetchall()
+        else:
+            extra = conn.execute(
+                "SELECT symbol, name FROM hk_connect WHERE name LIKE ? ORDER BY symbol LIMIT ?",
+                (f"%{text}%", limit),
+            ).fetchall()
+        for symbol, name in extra:
+            if symbol in seen:
+                continue
+            items.append((symbol, name))
+            seen.add(symbol)
+            if len(items) >= limit:
+                break
+
+    return [
+        {"symbol": symbol, "name": name, "market": "hk" if len(symbol) == 5 else "cn"}
+        for symbol, name in items
+    ]
 
 
 def lookup(conn: sqlite3.Connection, symbol: str) -> str | None:

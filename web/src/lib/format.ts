@@ -17,9 +17,16 @@ export const fmtAmount = (value?: number | null): string => {
   return value.toFixed(0)
 }
 
-/** 成交量单位是「手」，展示为万手 */
-export const fmtVolume = (value?: number | null): string => {
+/**
+ * 成交量：A 股库里存「手」，港股存「股」（新浪港股不给手），
+ * 所以港股按万股展示，避免把 2400 万股写成 2400 万手。
+ */
+export const fmtVolume = (value?: number | null, market?: 'cn' | 'hk'): string => {
   if (value == null || Number.isNaN(value)) return '—'
+  if (market === 'hk') {
+    if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)} 亿股`
+    return `${(value / 1e4).toFixed(0)} 万股`
+  }
   if (Math.abs(value) >= 1e4) return `${(value / 1e4).toFixed(2)}`
   return String(value)
 }
@@ -28,6 +35,20 @@ export const fmtMoney = (value?: number | null): string => {
   if (value == null || Number.isNaN(value)) return '—'
   const sign = value > 0 ? '+' : ''
   return `${sign}${value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
+}
+
+/**
+ * 交易现金流符号：买入是「掏出去的钱」记正，卖出是「收回来得钱」记负，
+ * 这样加总起来就是净买入额（当前看板约定）。
+ */
+export const signedAmount = (amount: number, side: 'buy' | 'sell'): number =>
+  side === 'buy' ? Math.abs(amount) : -Math.abs(amount)
+
+/** 带正负号的金额：+11,640 / -20,517 / 0 */
+export const fmtSigned = (value?: number | null): string => {
+  if (value == null || Number.isNaN(value)) return '—'
+  const sign = value > 0 ? '+' : value < 0 ? '-' : ''
+  return `${sign}${Math.abs(value).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
 }
 
 /** 红涨绿跌（A 股约定，和美股相反） */

@@ -11,11 +11,12 @@ from app.config import Settings
 from app.deps import get_conn, get_settings, require_token
 from app.schemas import QuoteSeries, SyncRequest
 from app.services import market_sync, quotes
+from app.services import signals as signal_service
 from app.services.trades import symbols_for_sync
 
 router = APIRouter(prefix="/api/quotes", tags=["quotes"])
 
-SymbolPath = Annotated[str, Path(pattern=r"^\d{6}$", description="6 位股票代码")]
+SymbolPath = Annotated[str, Path(pattern=r"^\d{5,6}$", description="6 位 A 股 / 5 位港股代码")]
 
 
 @router.get("/coverage", summary="库内行情覆盖情况")
@@ -61,6 +62,12 @@ def get_bars(
     limit: int | None = Query(default=None, ge=1, le=5000, description="最近 N 条"),
     adjust: str = Query(default=""),
     ma: str | None = Query(default=None, description="移动均线，如 5,10,20"),
+    signal: str = Query(
+        default="ma_cross",
+        description="战法信号：ma_cross（默认，MA5 上穿 MA20 买 / 下穿卖）或 none 关闭",
+    ),
+    fast: int = Query(default=signal_service.DEFAULT_FAST, ge=2, le=120, description="快线周期"),
+    slow: int = Query(default=signal_service.DEFAULT_SLOW, ge=3, le=250, description="慢线周期"),
 ) -> QuoteSeries:
     bars = quotes.list_bars(conn, symbol, start=start, end=end, adjust=adjust, limit=limit)
     if not bars:
@@ -73,6 +80,20 @@ def get_bars(
                 windows.append(int(token))
         if windows:
             quotes.add_moving_averages(bars, windows)
+
+    signals: list[dict[str, Any]] | None = None
+    signal_stats: dict[str, Any] | None = None
+    if signal != "none":
+        # 信号与胜率必须按全量历史算：只截窗口会让「3 月」视图的胜率变成个位数样本
+        history = (
+            bars
+            if (limit is None and not start and not end)
+            else quotes.list_bars(conn, symbol, adjust=adjust)
+        )
+        computed = signal_service.ma_cross_signals(history, fast=fast, slow=slow)
+        signals = computed["points"]
+        signal_stats = computed["stats"]
+
     return QuoteSeries(
         symbol=symbol,
         adjust=adjust,
@@ -80,6 +101,8 @@ def get_bars(
         start=bars[0]["trade_date"],
         end=bars[-1]["trade_date"],
         bars=bars,
+        signals=signals,
+        signal_stats=signal_stats,
     )
 
 

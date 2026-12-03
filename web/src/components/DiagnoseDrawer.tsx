@@ -59,7 +59,7 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
       setLoading(true)
       setError(null)
       try {
-        const response = await api.analyze(symbol, { refresh, lookback: 180 })
+        const response = await api.analyze(symbol, { refresh, lookback: 250 })
         setData(response)
       } catch (err) {
         setData(null)
@@ -150,7 +150,7 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
               <div className="h-[92px] animate-pulse rounded-xl bg-soft-2" />
               <div className="h-[132px] animate-pulse rounded-xl bg-soft-2" />
               <p className="pt-1 text-center text-[10.5px] text-faint">
-                正在组装 180 根日线并调用模型，首次分析约需 5~20 秒…
+                正在组装 250 根日线（约一年）并调用模型，首次分析约需 5~20 秒…
               </p>
             </div>
           ) : error ? (
@@ -314,9 +314,16 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
                       ['MA5', fmtPrice(metrics.ma5)],
                       ['MA20', fmtPrice(metrics.ma20)],
                       ['MA60', fmtPrice(metrics.ma60)],
+                      ['MA120', fmtPrice(metrics.ma120)],
+                      ['MA250', fmtPrice(metrics.ma250)],
                       ['20 日高', fmtPrice(metrics.high_20)],
                       ['20 日低', fmtPrice(metrics.low_20)],
                       ['20 日涨幅', fmtPct(metrics.ret_20)],
+                      ['一年高', fmtPrice(metrics.high_250)],
+                      ['一年低', fmtPrice(metrics.low_250)],
+                      ['一年涨幅', fmtPct(metrics.ret_250)],
+                      ['区间分位', metrics.range_position_250 == null ? '—' : `${metrics.range_position_250}%`],
+                      ['最大回撤', fmtPct(metrics.max_drawdown)],
                     ].map(([label, value]) => (
                       <div key={label} className="flex justify-between gap-2">
                         <span className="text-faint">{label}</span>

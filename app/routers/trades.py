@@ -5,11 +5,23 @@ from __future__ import annotations
 import sqlite3
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Path,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 
-from app.deps import get_conn, require_token
-from app.schemas import TradeCreate, TradeOut, TradeUpdate
-from app.services import analytics, trades as trade_service
+from app.config import Settings
+from app.deps import get_conn, get_settings, require_token
+from app.schemas import ScreenshotImport, TradeCreate, TradeOut, TradeUpdate
+from app.services import screenshot as screenshot_service
+from app.services import analytics, stock_names, trades as trade_service
 
 router = APIRouter(prefix="/api/trades", tags=["trades"])
 
@@ -39,7 +51,7 @@ def create_trade(payload: TradeCreate, conn: Annotated[sqlite3.Connection, Depen
 @router.get("", summary="交易日志列表")
 def list_trades(
     conn: Annotated[sqlite3.Connection, Depends(get_conn)],
-    symbol: str | None = Query(default=None, pattern=r"^\d{6}$"),
+    symbol: str | None = Query(default=None, pattern=r"^\d{5,6}$"),
     side: str | None = Query(default=None, pattern="^(buy|sell)$"),
     start: str | None = Query(default=None, description="YYYY-MM-DD，含"),
     end: str | None = Query(default=None, description="YYYY-MM-DD，含"),
@@ -53,6 +65,66 @@ def list_trades(
         conn, symbol=symbol, side=side, start=start, end=end
     )
     return {"total": total, "limit": limit, "offset": offset, "items": items}
+
+
+@router.post(
+    "/parse-image",
+    summary="识别交割单截图（只解析，不落库）",
+    dependencies=[Depends(require_token)],
+)
+async def parse_image(
+    file: Annotated[UploadFile, File(description="券商 App 成交 / 交割单截图")],
+    conn: Annotated[sqlite3.Connection, Depends(get_conn)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, Any]:
+    """上传截图 → 返回股票信息与多笔成交，交给前端勾选确认后再导入。"""
+    raw = await file.read()
+    mime = (file.content_type or "").split(";")[0].strip().lower()
+    try:
+        result = screenshot_service.parse_screenshot(raw, mime or "image/png", settings)
+    except screenshot_service.ScreenshotError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if not result["symbol"]:
+        raise HTTPException(
+            status_code=422,
+            detail="只识别到成交、没读到股票代码；请把顶部的股票名称/代码一起截进来",
+        )
+
+    name = result["name"] or stock_names.lookup(conn, result["symbol"])
+    in_watchlist = result["symbol"] in {row["symbol"] for row in trade_service.list_watch(conn)}
+    # 先跟库里对一遍：重复的笔数在勾选列表里灰掉，不让用户误加
+    trades = screenshot_service.annotate_duplicates(conn, result["symbol"], result["trades"])
+    duplicates = sum(1 for item in trades if item.get("duplicate_of"))
+    return {
+        **result,
+        "trades": trades,
+        "duplicates": duplicates,
+        "name": name,
+        "in_watchlist": in_watchlist,
+    }
+
+
+@router.post(
+    "/import",
+    summary="批量导入截图识别出的成交（不在自选池会自动加入）",
+    dependencies=[Depends(require_token)],
+)
+def import_trades(
+    payload: ScreenshotImport,
+    conn: Annotated[sqlite3.Connection, Depends(get_conn)],
+) -> dict[str, Any]:
+    try:
+        return screenshot_service.import_trades(
+            conn,
+            symbol=payload.symbol,
+            name=payload.name,
+            trades=[item.model_dump() for item in payload.trades],
+            add_to_watchlist=payload.add_to_watchlist,
+            skip_duplicates=payload.skip_duplicates,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/{trade_id}", response_model=TradeOut, summary="交易详情")

@@ -1,5 +1,9 @@
 import type {
   DiagnoseResponse,
+  HkConnectResponse,
+  ScreenshotImportResult,
+  ScreenshotParseResponse,
+  ScreenshotTrade,
   QuoteSeries,
   SnapshotRow,
   StockName,
@@ -63,6 +67,36 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T
 }
 
+/** multipart 上传（截图识别）；不能带 Content-Type，交给浏览器生成 boundary */
+async function upload<T>(path: string, form: FormData): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(`${BASE}${path}`, { method: 'POST', body: form })
+  } catch {
+    throw new ApiError(0, '连不上后端，请先启动 uvicorn app.main:app --port 8000')
+  }
+  const text = await response.text()
+  let data: unknown = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      data = null
+    }
+  }
+  if (!response.ok) {
+    const detail = (data as { detail?: unknown } | null)?.detail
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : Array.isArray(detail)
+          ? detail.map((item: { msg?: string }) => item.msg ?? '').join('；')
+          : text.trim().slice(0, 200) || `请求失败（HTTP ${response.status}）`
+    throw new ApiError(response.status, message)
+  }
+  return data as T
+}
+
 export const api = {
   health: () =>
     request<{
@@ -85,12 +119,33 @@ export const api = {
       expected_date: string | null
       latest_date: string | null
       stale_symbols: string[]
+      /** 库里一行行情都没有的标的（新加自选 / 截图导入），任何时候都该补 */
+      empty_symbols: string[]
       needs_sync: boolean
     }>(
       `/api/quotes/freshness${
         symbols && symbols.length ? `?symbols=${encodeURIComponent(symbols.join(','))}` : ''
       }`,
     ),
+
+  /** 交割单截图 → 结构化成交（只解析，不落库） */
+  parseScreenshot: (file: File) => {
+    const form = new FormData()
+    form.append('file', file, file.name || 'screenshot.png')
+    return upload<ScreenshotParseResponse>('/api/trades/parse-image', form)
+  },
+
+  /** 把勾选的成交批量入库；标的不在自选池会自动加入 */
+  importTrades: (payload: {
+    symbol: string
+    name?: string | null
+    trades: ScreenshotTrade[]
+    add_to_watchlist?: boolean
+  }) =>
+    request<ScreenshotImportResult>('/api/trades/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   watchlist: () => request<{ count: number; items: WatchItem[] }>('/api/watchlist'),
 
@@ -114,6 +169,19 @@ export const api = {
       `/api/stocks/search?q=${encodeURIComponent(q)}&limit=${limit}`,
     ),
 
+  /** 港股通标的名单（本地缓存，不联网；query 可空） */
+  hkConnect: (query?: string, limit = 200) => {
+    const params = new URLSearchParams({ limit: String(limit) })
+    if (query) params.set('query', query)
+    return request<HkConnectResponse>(`/api/hk/connect?${params.toString()}`)
+  },
+
+  /** 重新拉取港股通名单（深交所官方源，约 700 只，要翻 36 页，约 10 秒） */
+  refreshHkConnect: () =>
+    request<{ count: number; updated_at: string | null }>('/api/hk/connect/refresh', {
+      method: 'POST',
+    }),
+
   /** 同步行情（阻塞到抓完）：加自选后用它把新标的的数据补上 */
   sync: (symbols: string[], startDate?: string) =>
     request<SyncResult>('/api/quotes/sync', {
@@ -121,8 +189,18 @@ export const api = {
       body: JSON.stringify({ symbols, start_date: startDate ?? null }),
     }),
 
-  bars: (symbol: string, limit = 120) =>
-    request<QuoteSeries>(`/api/quotes/${symbol}?limit=${limit}&ma=5,20`),
+  /** limit 不传 / 为 0 表示不截断，返回库里全部历史 */
+  bars: (symbol: string, limit?: number, signal: { fast?: number; slow?: number } | 'none' = {}) => {
+    const query = new URLSearchParams({ ma: '5,20' })
+    if (signal === 'none') query.set('signal', 'none')
+    else {
+      query.set('signal', 'ma_cross')
+      if (signal.fast) query.set('fast', String(signal.fast))
+      if (signal.slow) query.set('slow', String(signal.slow))
+    }
+    if (limit && limit > 0) query.set('limit', String(limit))
+    return request<QuoteSeries>(`/api/quotes/${symbol}?${query.toString()}`)
+  },
 
   /** AI 行情诊断：同一交易日同一模型走后端缓存，refresh=true 强制重算 */
   analyze: (symbol: string, options: { refresh?: boolean; lookback?: number } = {}) => {
@@ -133,10 +211,11 @@ export const api = {
     return request<DiagnoseResponse>(`/api/analyze/${symbol}${suffix}`)
   },
 
-  trades: (start?: string, end?: string, limit = 50) => {
+  trades: (start?: string, end?: string, limit = 50, symbol?: string) => {
     const query = new URLSearchParams({ limit: String(limit) })
     if (start) query.set('start', start)
     if (end) query.set('end', end)
+    if (symbol) query.set('symbol', symbol)
     return request<TradeList>(`/api/trades?${query.toString()}`)
   },
 

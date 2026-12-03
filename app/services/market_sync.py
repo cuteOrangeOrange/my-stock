@@ -137,6 +137,10 @@ def is_trading_day(conn, day: date) -> bool:
     return is_open
 
 
+#: 港股 16:00 收盘，比 A 股晚一小时（与采集器的 HK_CUTOFF 保持一致）
+HK_CUTOFF = "16:10"
+
+
 def freshness(
     conn,
     *,
@@ -187,10 +191,23 @@ def freshness(
     closed = now.time() >= cutoff_time
     expected = today.isoformat() if (trading and closed) else None
 
+    # 库里一行都没有的标的（新加自选、截图导入自动入池）：
+    # 跟收盘没关系，任何时候都该补一次历史，否则 K 线是空的。
+    empty_symbols = [s for s in (symbols or []) if latest_by_symbol.get(s) is None]
+
     stale_symbols: list[str] = []
     if expected:
         if symbols:
-            stale_symbols = [s for s in symbols if (latest_by_symbol.get(s) or "") < expected]
+            # 港股 16:00 才收盘（另有 10 分钟落库缓冲），A 股的 15:05 界线对港股偏早，
+            # 会误判港股整天"落后"。这里按标的所属市场分别给界线。
+            hk_cutoff_time = datetime.strptime(HK_CUTOFF, "%H:%M").time()
+            for item in symbols:
+                latest_day = latest_by_symbol.get(item) or ""
+                if len(item) == 5:
+                    if now.time() >= hk_cutoff_time and latest_day < expected:
+                        stale_symbols.append(item)
+                elif latest_day < expected:
+                    stale_symbols.append(item)
         elif latest is None or latest < expected:
             stale_symbols = list(symbols or [])
 
@@ -204,5 +221,10 @@ def freshness(
         "expected_date": expected,
         "latest_date": latest,
         "stale_symbols": stale_symbols,
-        "needs_sync": bool(stale_symbols) if symbols else bool(expected and (latest is None or latest < expected)),
+        "empty_symbols": empty_symbols,
+        "needs_sync": (
+            bool(stale_symbols or empty_symbols)
+            if symbols
+            else bool(expected and (latest is None or latest < expected))
+        ),
     }

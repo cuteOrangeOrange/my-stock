@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS stock_name (
 );
 CREATE INDEX IF NOT EXISTS idx_stock_name_name ON stock_name (name);
 
+-- 港股通（南向）标的名单：用于按名称搜港股、给自选打「港股通」标记
+CREATE TABLE IF NOT EXISTS hk_connect (
+    symbol     TEXT PRIMARY KEY,              -- 5 位港股代码
+    name       TEXT,
+    updated_at TEXT NOT NULL
+);
+
 -- 交易日历（缓存 akshare 的交易日，避免每次判交易日都请求网络）
 CREATE TABLE IF NOT EXISTS trade_calendar (
     trade_date TEXT PRIMARY KEY,

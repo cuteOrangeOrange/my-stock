@@ -7,7 +7,7 @@ import sqlite3
 import sys
 import tempfile
 from pathlib import Path
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -269,6 +269,13 @@ check("自定义截止时间",
 
 # 16) 端到端：sync_symbol 真的不会去要当天数据
 #     用 23:59 当截止时间，保证无论几点跑测试都处于"盘中"分支
+# 这两个日期必须跟着"今天"走：effective_end_date 只有当请求日 == 真实今天时才会截断，
+# 写死 20261202 在 12-03 之后就会退化成"历史区间不截断"，测试假失败。
+_real_today = datetime.now().strftime("%Y%m%d")
+_real_yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")
+_real_today_iso = datetime.now().strftime("%Y-%m-%d")
+
+
 def run_sync(cutoff, db_suffix):
     db = str(Path(tempfile.gettempdir()) / f"ashare_cutoff_{db_suffix}.db")
     for suffix in ("", "-wal", "-shm"):
@@ -294,13 +301,13 @@ def run_sync(cutoff, db_suffix):
     real = m.fetch_daily
     m.fetch_daily = spy
     try:
-        cfg = m.SyncConfig(db_path=Path(db), start_date="20261201",
-                           end_date="20261202", adjust="", retries=1,
+        cfg = m.SyncConfig(db_path=Path(db), start_date=_real_yesterday,
+                           end_date=_real_today, adjust="", retries=1,
                            intraday_cutoff=cutoff)
         conn = m.connect(Path(db))
         m.sync_symbol(conn, "600519", cfg)
         has_today = conn.execute(
-            "SELECT COUNT(*) FROM stock_daily WHERE trade_date='2026-12-02'").fetchone()[0]
+            "SELECT COUNT(*) FROM stock_daily WHERE trade_date=?", (_real_today_iso,)).fetchone()[0]
         conn.close()
     finally:
         m.fetch_daily = real
@@ -308,10 +315,10 @@ def run_sync(cutoff, db_suffix):
 
 import os  # noqa: E402 - 只为清理临时库
 asked, has_today = run_sync("23:59", "guard_on")
-check("盘中只请求到昨天", asked["end"] == "20261201", asked["end"])
+check("盘中只请求到昨天", asked["end"] == _real_yesterday, asked["end"])
 check("盘中不写当天 K 线", has_today == 0, f"today_rows={has_today}")
 asked, has_today = run_sync("00:00", "guard_off")
-check("收盘后请求到当天", asked["end"] == "20261202", asked["end"])
+check("收盘后请求到当天", asked["end"] == _real_today, asked["end"])
 check("收盘后可写当天", has_today == 1, f"today_rows={has_today}")
 
 failed = [n for n, ok in checks if not ok]

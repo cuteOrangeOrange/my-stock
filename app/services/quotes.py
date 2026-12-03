@@ -53,7 +53,43 @@ def list_bars(
             f"WHERE {clause} ORDER BY trade_date ASC"
         )
         rows = conn.execute(sql, params).fetchall()
-    return _rows_to_dicts(rows)
+    bars = _rows_to_dicts(rows)
+    return fill_series(conn, bars, adjust, symbol=symbol)
+
+
+def fill_series(
+    conn: sqlite3.Connection,
+    bars: list[dict[str, Any]],
+    adjust: str = "",
+    symbol: str | None = None,
+) -> list[dict[str, Any]]:
+    """给序列里缺涨跌额的 bar 补上前收盘。
+
+    落库时可能因为上游只给 OHLCV（新浪/腾讯）、或者早期数据没补，
+    出现 pct_change 为空，前端「涨跌幅」就会显示成「—」。
+    这里统一按前一根收盘（序列首根回库查）补齐。
+    """
+    prev: float | None = None
+    for bar in bars:
+        if prev is None:
+            prev = _prev_close(
+                conn, symbol or bar.get("symbol") or "", bar["trade_date"], adjust,
+            )
+        if prev and (
+            bar.get("pct_change") is None or bar.get("change") is None
+            or bar.get("amplitude") is None
+        ):
+            close = bar.get("close")
+            if close is not None:
+                if bar.get("change") is None:
+                    bar["change"] = round(float(close) - prev, 4)
+                if bar.get("pct_change") is None:
+                    bar["pct_change"] = round((float(close) - prev) / prev * 100, 4)
+                if bar.get("amplitude") is None and bar.get("high") is not None and bar.get("low") is not None:
+                    bar["amplitude"] = round((float(bar["high"]) - float(bar["low"])) / prev * 100, 4)
+        if bar.get("close") is not None:
+            prev = float(bar["close"])
+    return bars
 
 
 def _prev_close(conn: sqlite3.Connection, symbol: str, trade_date: str, adjust: str) -> float | None:

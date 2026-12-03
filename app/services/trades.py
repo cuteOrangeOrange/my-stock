@@ -147,6 +147,51 @@ def delete_trade(conn: sqlite3.Connection, trade_id: int) -> bool:
     return cursor.rowcount > 0
 
 
+# 价格比较容差：截图识别出来的价格可能带 0.001 级误差，不能用等号
+PRICE_EPS = 0.005
+
+
+def find_duplicate(
+    conn: sqlite3.Connection,
+    *,
+    symbol: str,
+    side: str,
+    trade_date: str,
+    trade_time: str | None,
+    price: float,
+    quantity: int,
+) -> tuple[dict[str, Any] | None, str]:
+    """找库中「同一笔成交」。
+
+    判重口径 = 股票 + 买卖方向 + 成交日期 + 成交时间 + 成交价（±0.005）+ 数量。
+    - 时间对得上 → `exact`，几乎肯定是同一笔（重复导入同一张截图就是这种）；
+    - 两边有一边没记时间（手工补录过、或截图把时间裁掉了）→ 退化成
+      「同标的同日同方向同价同量」也算重复，记为 `time-missing`。
+    手续费不参与判定：券商费用有最低 5 元、按成交额比例等差异，拿来比会漏判。
+    """
+    rows = conn.execute(
+        """
+        SELECT * FROM trade_log
+        WHERE deleted_at IS NULL AND symbol = ? AND side = ? AND trade_date = ?
+          AND quantity = ? AND ABS(price - ?) < ?
+        """,
+        (symbol, side, trade_date, int(quantity), float(price), PRICE_EPS),
+    ).fetchall()
+    if not rows:
+        return None, ""
+
+    for row in rows:
+        if (row["trade_time"] or "") == (trade_time or ""):
+            return row_to_dict(row), "exact"
+
+    for row in rows:
+        # 只有「至少一边没时间」才降级匹配，避免同一价位同量的两笔真实成交被误判
+        if not row["trade_time"] or not trade_time:
+            return row_to_dict(row), "time-missing"
+
+    return None, ""
+
+
 def all_trades_for_stats(
     conn: sqlite3.Connection, *, start: str | None = None, end: str | None = None
 ) -> list[dict[str, Any]]:
@@ -192,7 +237,17 @@ def list_watch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     已存在的标的被再次 POST 只会更新名称/备注，不会挪动位置。
     """
     rows = conn.execute("SELECT * FROM watchlist ORDER BY sort_order, symbol").fetchall()
-    return [dict(row) for row in rows]
+    # 港股 5 位 / A 股 6 位；再标一下是不是港股通标的，前端好打徽标
+    hk_symbols = {
+        row[0] for row in conn.execute("SELECT symbol FROM hk_connect").fetchall()
+    }
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["market"] = "hk" if len(str(row["symbol"])) == 5 else "cn"
+        item["hk_connect"] = row["symbol"] in hk_symbols
+        items.append(item)
+    return items
 
 
 def remove_watch(conn: sqlite3.Connection, symbol: str) -> bool:

@@ -105,7 +105,7 @@ logger = logging.getLogger("ashare")
 
 DDL = """
 CREATE TABLE IF NOT EXISTS stock_daily (
-    symbol      TEXT    NOT NULL,             -- 6 位代码
+    symbol      TEXT    NOT NULL,             -- 6 位 A 股 / 5 位港股
     trade_date  TEXT    NOT NULL,             -- YYYY-MM-DD
     adjust      TEXT    NOT NULL DEFAULT '',  -- '' / 'qfq' / 'hfq'
     open        REAL,
@@ -267,12 +267,23 @@ def call_with_retry(
 
 
 def normalize_symbol(raw: Any) -> str:
-    """把 sh600519 / 600519.SH / 600519 / '600519 ' 统一成 6 位代码。"""
+    """把 sh600519 / 600519.SH / 600519 / '00700.HK' / 700 统一成纯数字代码。
+
+    A 股 6 位、港股 5 位，长度即市场；港股不足 5 位时左补 0（700 -> 00700）。
+    """
     text = str(raw).strip().strip('"').strip("'")
-    match = re.search(r"\d{6}", text)
+    match = re.search(r"\d{6}|\d{5}|\d{4}|\d{1,5}", text)
     if not match:
         raise ValueError(f"无法识别的股票代码: {raw!r}")
-    return match.group(0)
+    digits = match.group(0)
+    if len(digits) == 6:
+        return digits
+    return digits.zfill(5)
+
+
+def is_hk_symbol(symbol: Any) -> bool:
+    """5 位 -> 港股。与 app/markets.py 的判断保持一致。"""
+    return len(normalize_symbol(symbol)) == 5
 
 
 def normalize_symbols(items: Iterable[Any]) -> list[str]:
@@ -367,6 +378,11 @@ def to_canonical(
         if column in frame.columns:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
 
+    # 新浪港股给的是 float32 味的数（359.20001），统一收敛到 3 位，A 股本来就 2 位不受影响
+    price_columns = [c for c in ("open", "high", "low", "close") if c in frame.columns]
+    if price_columns:
+        frame[price_columns] = frame[price_columns].round(3)
+
     if volume_in_shares and "volume" in frame.columns:
         frame["volume"] = frame["volume"] / 100.0
     if turnover_is_ratio and "turnover" in frame.columns:
@@ -411,6 +427,8 @@ def clip_to_range(df: pd.DataFrame, start_date: str, end_date: str) -> pd.DataFr
 #: 收盘后留 5 分钟给数据源补全最后一根日线；盘中同步会把 end_date 截到昨天，
 #: 避免把没收盘的半根 K 线当成完整日线写进库
 DEFAULT_CUTOFF = "15:05"
+#: 港股收盘 16:00（与内地同时区），收盘后要再留几分钟给源侧结算
+HK_CUTOFF = "16:10"
 
 
 def effective_end_date(
@@ -494,6 +512,49 @@ SOURCE_FETCHERS: dict[str, Callable[..., pd.DataFrame]] = {
 }
 
 
+# -------------------------------- 港股 ------------------------------------- #
+
+def _fetch_hk_sina(symbol: str, start_date: str, end_date: str, adjust: str, period: str) -> pd.DataFrame:
+    """港股新浪源：整段返回全历史，本地按区间裁。
+
+    akshare 只有 stock_hk_hist_sina（无区间参数），列是
+    date/open/high/low/close/volume/amount，成交量单位已经是「股」；
+    港股没有统一「手」的概念（每手股数因股而异），所以不做 /100。
+    """
+    import akshare as ak
+
+    raw = ak.stock_hk_hist_sina(symbol=normalize_symbol(symbol), period=period, adjust=adjust)
+    canonical = to_canonical(raw, volume_in_shares=False, turnover_is_ratio=False)
+    return clip_to_range(canonical, start_date, end_date)
+
+
+def _fetch_hk_em(symbol: str, start_date: str, end_date: str, adjust: str, period: str) -> pd.DataFrame:
+    """港股东财源：原生带振幅/涨跌幅，但 push2 容易限流，作为备用源。"""
+    import akshare as ak
+
+    raw = ak.stock_hk_hist_em(
+        symbol=normalize_symbol(symbol),
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+        adjust=adjust,
+    )
+    return clip_to_range(raw, start_date, end_date)
+
+
+def _fetch_hk_tx(symbol: str, start_date: str, end_date: str, adjust: str, period: str) -> pd.DataFrame:
+    raise NotImplementedError("腾讯源不提供港股日线")
+
+
+#: 港股默认源顺序：新浪在前（东财 push2 对港股同样限流严重）
+HK_SOURCE_FETCHERS: dict[str, Callable[..., pd.DataFrame]] = {
+    "sina": _fetch_hk_sina,
+    "em": _fetch_hk_em,
+    "tx": _fetch_hk_tx,
+}
+HK_DEFAULT_SOURCES: tuple[str, ...] = ("sina", "em")
+
+
 def fetch_daily(
     symbol: str,
     start_date: str,
@@ -506,14 +567,16 @@ def fetch_daily(
 
     返回的 DataFrame 在 ``attrs['source']`` 里记录实际生效的源，便于排查。
     """
-    order = tuple(sources) if sources else DEFAULT_SOURCES
+    hk = is_hk_symbol(symbol)
+    table = HK_SOURCE_FETCHERS if hk else SOURCE_FETCHERS
+    order = tuple(sources) if sources else (HK_DEFAULT_SOURCES if hk else DEFAULT_SOURCES)
     errors: list[str] = []
     saw_empty: str | None = None
 
     for source in order:
-        fetcher = SOURCE_FETCHERS.get(source)
+        fetcher = table.get(source)
         if fetcher is None:
-            raise ValueError(f"未知数据源 {source!r}，可选: {', '.join(SOURCE_FETCHERS)}")
+            raise ValueError(f"未知数据源 {source!r}，可选: {', '.join(table)}")
 
         label = SOURCE_LABELS.get(source, source)
         try:
@@ -656,15 +719,18 @@ def sync_symbol(conn: sqlite3.Connection, symbol: str, cfg: SyncConfig) -> SyncR
     else:
         start_date = cfg.start_date
 
-    # 盘中（未到 cutoff）不碰当天，避免把没收盘的半根日线写进库
+    # 盘中（未到 cutoff）不碰当天，避免把没收盘的半根日线写进库。
+    # 港股 16:00 才收盘，用 A 股的 15:05 会把当天的半根线写进来。
+    hk = is_hk_symbol(symbol)
+    cutoff = HK_CUTOFF if hk else cfg.intraday_cutoff
     end_date = effective_end_date(
         cfg.end_date,
-        cutoff=cfg.intraday_cutoff,
+        cutoff=cutoff,
         allow_intraday=cfg.allow_intraday,
     )
     if end_date != cfg.end_date:
         logger.info("[%s] 盘中同步（未到 %s），结束日期截到 %s",
-                    symbol, cfg.intraday_cutoff, end_date)
+                    symbol, cutoff, end_date)
 
     if start_date > end_date:
         logger.info("[%s] 本地已是最新（%s），跳过", symbol, last_date)
@@ -674,9 +740,12 @@ def sync_symbol(conn: sqlite3.Connection, symbol: str, cfg: SyncConfig) -> SyncR
     mode = "整段" if (cfg.full_refresh or adjust in ADJUST_FULL_REFRESH) else "增量"
     logger.info("[%s] %s抓取 %s ~ %s (adjust=%r)", symbol, mode, start_date, end_date, adjust or "不复权")
 
+    # 港股走新浪优先；调用方没显式指定源（还是默认那三个）时不把 A 股顺序传下去
+    sources = None if (hk and tuple(cfg.sources) == tuple(DEFAULT_SOURCES)) else cfg.sources
+
     def _job() -> pd.DataFrame:
         df = fetch_daily(symbol, start_date, end_date, adjust=adjust, period=cfg.period,
-                        sources=cfg.sources)
+                        sources=sources)
         # 首次全量却拿到空表，多半是上游抖动，交给重试
         if (df is None or df.empty) and start_date == cfg.start_date and not last_date:
             raise RetryableError("上游返回空数据")

@@ -14,7 +14,7 @@ from app.services import diagnose as diagnose_service
 
 router = APIRouter(prefix="/api/analyze", tags=["analyze"])
 
-SymbolPath = Annotated[str, Path(pattern=r"^\d{6}$", description="6 位股票代码")]
+SymbolPath = Annotated[str, Path(pattern=r"^\d{5,6}$", description="6 位 A 股 / 5 位港股代码")]
 
 
 @router.get("/{symbol}", summary="AI 诊断单只标的（趋势 / 关键位 / 量价配合）")

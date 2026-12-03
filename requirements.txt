@@ -12,3 +12,4 @@ apscheduler>=3.10
 
 # 测试
 pytest>=8.0
+python-multipart>=0.0.9

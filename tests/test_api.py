@@ -170,7 +170,8 @@ def test_trade_crud(client):
 
 
 @pytest.mark.parametrize("overrides", [
-    {"symbol": "60051"},          # 5 位
+    {"symbol": "6005"},           # 4 位（5 位现在是合法的港股代码）
+    {"symbol": "6005199"},        # 7 位
     {"price": 0},                 # 价格非法
     {"quantity": -1},
     {"side": "hold"},
@@ -863,3 +864,276 @@ def test_freshness_endpoint(client):
     assert body["today"]
     assert "needs_sync" in body
     assert isinstance(body["stale_symbols"], list)
+
+
+# --------------------------------------------------------------------------- #
+# 交割单截图识别
+# --------------------------------------------------------------------------- #
+
+def test_normalize_cleans_dirty_model_output():
+    from app.services.screenshot import normalize
+
+    raw = {
+        "symbol": "SH601985",
+        "name": " 中国核电 ",
+        "trades": [
+            {"side": "卖出", "trade_date": "2026/12/02", "trade_time": "9:50:33",
+             "price": "9.700", "quantity": "-3200", "fee": "18.93", "amount": "31,040.00"},
+            {"side": "买入", "trade_date": "2026-11-30", "trade_time": "14:04:04",
+             "price": "9.610", "quantity": 1000, "fee": "1.06", "amount": "9,610.00"},
+            # 缺日期：跳过但留 warning
+            {"side": "买入", "trade_date": "", "price": 9.6, "quantity": 100},
+            # 与上一笔完全相同：去重
+            {"side": "买入", "trade_date": "2026-11-30", "trade_time": "14:04:04",
+             "price": 9.61, "quantity": 1000, "fee": 1.06},
+            # 金额与 价格×数量 差太多：按成交价重算
+            {"side": "卖出", "trade_date": "2026-12-02", "price": 9.77, "quantity": 2100,
+             "fee": 12.52, "amount": 100},
+        ],
+    }
+    result = normalize(raw)
+
+    assert result["symbol"] == "601985"
+    assert result["name"] == "中国核电"
+    assert [item["trade_date"] for item in result["trades"]] == [
+        "2026-11-30", "2026-12-02", "2026-12-02",
+    ]
+    by_time = {item["trade_time"]: item for item in result["trades"]}
+    sell = by_time["09:50:33"]
+    assert sell["side"] == "sell"
+    assert sell["quantity"] == 3200          # 负号被归一
+    assert by_time[None]["amount"] == round(9.77 * 2100, 2)   # 金额重算
+    assert any("日期" in item for item in result["warnings"])
+    assert any("重复" in item for item in result["warnings"])
+    assert any("金额" in item for item in result["warnings"])
+
+
+def test_parse_image_endpoint(client, monkeypatch):
+    from app.services import screenshot
+
+    payload = {
+        "symbol": "601985",
+        "name": "中国核电",
+        "trades": [{
+            "side": "buy", "trade_date": "2026-11-30", "trade_time": "14:04:04",
+            "price": 9.61, "quantity": 1000, "fee": 1.06, "amount": 9610.0,
+        }],
+    }
+
+    def fake_call(messages, settings):
+        assert messages[0]["content"][1]["type"] == "image_url"   # 确实把图片发下去了
+        return json.dumps(payload, ensure_ascii=False), _provider()
+
+    monkeypatch.setattr(screenshot, "call_llm_with_provider", fake_call)
+
+    response = client.post(
+        "/api/trades/parse-image",
+        files={"file": ("order.png", b"\x89PNG\r\n\x1a\n fake", "image/png")},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["symbol"] == "601985"
+    assert body["name"] == "中国核电"
+    assert body["trades"][0]["quantity"] == 1000
+    assert body["in_watchlist"] is False
+    assert body["engine"] == "test(test-model)"
+
+
+def test_parse_image_rejects_blank_screenshot(client, monkeypatch):
+    from app.services import screenshot
+
+    def fake_call(messages, settings):
+        return json.dumps({"symbol": "601985", "name": "中国核电", "trades": []}), _provider()
+
+    monkeypatch.setattr(screenshot, "call_llm_with_provider", fake_call)
+
+    response = client.post(
+        "/api/trades/parse-image",
+        files={"file": ("empty.png", b"\x89PNG", "image/png")},
+    )
+    assert response.status_code == 422
+    assert "成交" in response.json()["detail"]
+
+
+def test_import_trades_writes_rows_and_watchlist(client):
+    payload = {
+        "symbol": "601985",
+        "name": "中国核电",
+        "add_to_watchlist": True,
+        "trades": [
+            {"side": "buy", "trade_date": "2026-11-30", "trade_time": "14:04:04",
+             "price": 9.61, "quantity": 1000, "fee": 1.06},
+            {"side": "sell", "trade_date": "2026-12-02", "trade_time": "10:25:32",
+             "price": 9.77, "quantity": 2100, "fee": 12.52},
+        ],
+    }
+    response = client.post("/api/trades/import", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["created"] == 2
+    assert len(body["ids"]) == 2
+    assert body["watchlist_added"] is True
+
+    # 交易确实落库；列表接口默认按成交日期倒序
+    listed = client.get("/api/trades", params={"symbol": "601985"}).json()
+    assert [item["trade_date"] for item in listed["items"]] == ["2026-12-02", "2026-11-30"]
+
+    # 标的不在自选池 -> 自动加入，且带上了名称
+    watch = client.get("/api/watchlist").json()["items"]
+    added = [item for item in watch if item["symbol"] == "601985"]
+    assert added and added[0]["name"] == "中国核电"
+
+    # 再导一次不会重复加自选
+    again = client.post("/api/trades/import", json={**payload, "trades": payload["trades"][:1]})
+    assert again.json()["watchlist_added"] is False
+
+
+def test_import_skips_trades_already_in_db(client):
+    """同一张交割单重复导入：库里有的必须跳过，不能写第二遍。"""
+    payload = {
+        "symbol": "600487",
+        "add_to_watchlist": False,
+        "trades": [
+            {"side": "buy", "trade_date": "2026-11-25", "trade_time": "10:12:03",
+             "price": 43.23, "quantity": 700, "fee": 5.0},
+            {"side": "sell", "trade_date": "2026-11-27", "trade_time": "14:30:11",
+             "price": 45.1, "quantity": 300, "fee": 4.2},
+        ],
+    }
+    first = client.post("/api/trades/import", json=payload).json()
+    assert first["created"] == 2 and first["skipped_count"] == 0
+
+    before = client.get("/api/trades", params={"symbol": "600487"}).json()["total"]
+
+    # 第二遍：整张图重贴，两笔都该被识别成重复
+    second = client.post("/api/trades/import", json=payload).json()
+    assert second["created"] == 0
+    assert second["skipped_count"] == 2
+    assert {item["existing_id"] for item in second["skipped"]} == set(first["ids"])
+    assert all(item["match"] == "exact" for item in second["skipped"])
+
+    after = client.get("/api/trades", params={"symbol": "600487"}).json()["total"]
+    assert after == before == 2
+
+    # 一笔重复 + 一笔新成交：只写新的那笔
+    mixed = client.post(
+        "/api/trades/import",
+        json={
+            **payload,
+            "trades": payload["trades"]
+            + [{"side": "buy", "trade_date": "2026-11-28", "trade_time": "09:31:00",
+                "price": 44.0, "quantity": 200, "fee": 5.0}],
+        },
+    ).json()
+    assert mixed["created"] == 1 and mixed["skipped_count"] == 2
+    assert client.get("/api/trades", params={"symbol": "600487"}).json()["total"] == 3
+
+    # 关掉判重（skip_duplicates=False）时允许强制写入
+    forced = client.post("/api/trades/import", json={**payload, "skip_duplicates": False}).json()
+    assert forced["created"] == 2 and forced["skipped_count"] == 0
+
+
+def test_find_duplicate_tolerates_price_noise_and_missing_time():
+    """识别出的价格常有 0.001 级误差；手工补录可能没时间，这两种都要算重复。"""
+    from app.db import connect as _connect, init_db as _init_db
+    from app.services import trades as trade_service
+    from app.schemas import TradeCreate
+
+    settings = replace(Settings(), db_path=Path(tempfile.mkdtemp()) / "dup.db")
+    _init_db(settings.db_path)
+    conn = _connect(settings.db_path)
+    created = trade_service.create_trade(
+        conn,
+        TradeCreate(symbol="002379", side="buy", trade_date="2026-11-26",
+                    trade_time=None, price=12.99, quantity=1600, fee=5.0),
+    )
+
+    # 价格差 0.003 且在容差内 + 两边都没时间 -> 命中
+    row, matched = trade_service.find_duplicate(
+        conn, symbol="002379", side="buy", trade_date="2026-11-26",
+        trade_time=None, price=12.993, quantity=1600,
+    )
+    assert row and row["id"] == created["id"] and matched == "exact"
+
+    # 一边有时间一边没时间 -> 降级匹配也算重复
+    row, matched = trade_service.find_duplicate(
+        conn, symbol="002379", side="buy", trade_date="2026-11-26",
+        trade_time="09:35:10", price=12.99, quantity=1600,
+    )
+    assert row and matched == "time-missing"
+
+    # 方向 / 日期 / 数量不同，都不是同一笔
+    for kwargs in (
+        {"side": "sell", "trade_date": "2026-11-26", "quantity": 1600},
+        {"side": "buy", "trade_date": "2026-11-25", "quantity": 1600},
+        {"side": "buy", "trade_date": "2026-11-26", "quantity": 1500},
+    ):
+        row, _ = trade_service.find_duplicate(
+            conn, symbol="002379", price=12.99, trade_time=None, **kwargs
+        )
+        assert row is None
+
+
+def test_parse_image_flags_duplicates(client, monkeypatch):
+    """解析阶段就把重复标出来，前端好在勾选时灰掉。"""
+    from app.services import screenshot
+
+    trade = {"side": "buy", "trade_date": "2026-11-20", "trade_time": "10:01:02",
+             "price": 9.5, "quantity": 500, "fee": 5.0}
+    client.post(
+        "/api/trades/import",
+        json={"symbol": "688049", "add_to_watchlist": False, "trades": [trade]},
+    )
+
+    payload = {
+        "symbol": "688049",
+        "name": "炬芯科技",
+        "trades": [
+            dict(trade),                                              # 已在库
+            {**trade, "trade_date": "2026-11-21", "price": 9.8},       # 新的一笔
+        ],
+    }
+
+    def fake_call(messages, settings):
+        return json.dumps(payload, ensure_ascii=False), _provider()
+
+    monkeypatch.setattr(screenshot, "call_llm_with_provider", fake_call)
+
+    body = client.post(
+        "/api/trades/parse-image",
+        files={"file": ("order.png", b"\x89PNG\r\n\x1a\n fake", "image/png")},
+    ).json()
+    assert body["duplicates"] == 1
+    flags = [item["duplicate_of"] for item in body["trades"]]
+    assert flags[0] and flags[1] is None
+
+
+def test_freshness_flags_symbol_without_any_data():
+    """新加自选 / 截图导入自动入池的标的库里一行都没有，任何时候都该补。"""
+    from app.db import connect as _connect
+    from app.services import market_sync
+
+    settings = replace(Settings(), db_path=Path(tempfile.mkdtemp()) / "fresh3.db")
+    seed_bars(settings.db_path)  # 只有 600519 有数据
+    conn = _connect(settings.db_path)
+
+    # 盘中（没过收盘线）：以前这里会漏判，导致新标的 K 线一直是空的
+    intraday = market_sync.freshness(
+        conn,
+        cutoff="15:05",
+        symbols=["600519", "601985"],
+        now=datetime(2024, 1, 8, 10, 30),
+    )
+    assert intraday["market_closed"] is False
+    assert intraday["empty_symbols"] == ["601985"]
+    assert intraday["needs_sync"] is True
+    # 有数据的 600519 盘中不该被催
+    assert intraday["stale_symbols"] == []
+
+    # 周末同样要补空标的
+    weekend = market_sync.freshness(
+        conn, cutoff="15:05", symbols=["601985"], now=datetime(2024, 1, 6, 10, 0),
+    )
+    assert weekend["is_trading_day"] is False
+    assert weekend["empty_symbols"] == ["601985"]
+    assert weekend["needs_sync"] is True

@@ -19,6 +19,61 @@ export interface Bar {
   ma20?: number | null
 }
 
+/** 战法信号点：MA5 上穿 MA20 = 买，下穿 = 卖（按全量历史计算） */
+export interface SignalPoint {
+  trade_date: string
+  side: Side
+  price: number | null
+  ma_fast: number | null
+  ma_slow: number | null
+  label: string
+}
+
+export interface SignalTrade {
+  entry_date: string
+  entry_price: number
+  exit_date: string
+  exit_price: number
+  return_pct: number | null
+  hold_bars: number | null
+}
+
+export interface SignalStats {
+  kind: string
+  fast: number
+  slow: number
+  label: string
+  note: string
+  bars: number
+  signal_count: number
+  buy_count: number
+  sell_count: number
+  closed_trades: number
+  wins: number
+  losses: number
+  win_rate: number | null
+  avg_return: number | null
+  avg_win: number | null
+  avg_loss: number | null
+  best: number | null
+  worst: number | null
+  profit_factor: number | null
+  avg_hold_bars: number | null
+  total_return: number | null
+  buy_hold_return: number | null
+  excess_return: number | null
+  open_position: {
+    entry_date: string
+    entry_price: number
+    latest_close: number
+    return_pct: number | null
+    hold_bars: number | null
+  } | null
+  span_start: string | null
+  span_end: string | null
+  trades: SignalTrade[]
+}
+
 export interface QuoteSeries {
   symbol: string
   adjust: string
@@ -26,6 +81,8 @@ export interface QuoteSeries {
   start: string | null
   end: string | null
   bars: Bar[]
+  signals?: SignalPoint[] | null
+  signal_stats?: SignalStats | null
 }
 
 export interface SnapshotRow {
@@ -48,6 +105,10 @@ export interface WatchItem {
   note: string | null
   sort_order: number
   created_at?: string
+  /** cn = 6 位 A 股；hk = 5 位港股 */
+  market?: 'cn' | 'hk'
+  /** 港股是否为港股通标的（A 股恒为 false） */
+  hk_connect?: boolean
 }
 
 export interface Trade {
@@ -146,6 +207,22 @@ export interface SyncResult {
 export interface StockName {
   symbol: string
   name: string
+  market?: 'cn' | 'hk'
+}
+
+/** GET /api/hk/connect 的条目（港股通标的） */
+export interface HkConnectItem {
+  symbol: string
+  name: string
+  market: 'hk'
+}
+
+export interface HkConnectResponse {
+  count: number
+  total: number
+  updated_at: string | null
+  stale: boolean
+  items: HkConnectItem[]
 }
 
 /** GET /api/analyze/{symbol} —— AI 行情诊断 */
@@ -177,11 +254,18 @@ export interface DiagnoseMetrics {
   ma5: number | null
   ma20: number | null
   ma60: number | null
+  ma120: number | null
+  ma250: number | null
   ret_20: number | null
+  ret_250: number | null
   high_20: number | null
   low_20: number | null
+  high_250: number | null
+  low_250: number | null
+  max_drawdown: number | null
   volume_ratio: number | null
   range_position_20: number | null
+  range_position_250: number | null
   [key: string]: unknown
 }
 
@@ -202,4 +286,42 @@ export interface DiagnoseResponse {
     provider?: string | null
     fallback_used?: boolean
   }
+}
+
+export interface ScreenshotTrade {
+  side: Side
+  trade_date: string
+  trade_time: string | null
+  price: number
+  quantity: number
+  fee: number
+  amount?: number | null
+  /** 命中库里已有成交时，那条记录的 id */
+  duplicate_of?: number | null
+  /** exact = 时间也对得上；time-missing = 有一边没记时间，按同日同价同量判重 */
+  duplicate_match?: string | null
+}
+
+export interface ScreenshotParseResponse {
+  symbol: string
+  name: string | null
+  trades: ScreenshotTrade[]
+  warnings: string[]
+  /** 实际读图的端点，如 hunyuan(hy4-flash) */
+  engine: string
+  in_watchlist: boolean
+  /** 识别出的成交里，有多少笔库里已经有了 */
+  duplicates: number
+}
+
+export interface ScreenshotImportResult {
+  symbol: string
+  name: string | null
+  created: number
+  ids: number[]
+  items: Trade[]
+  /** 被判定为重复、没有写入的成交 */
+  skipped: { trade: ScreenshotTrade; existing_id: number; match: string }[]
+  skipped_count: number
+  watchlist_added: boolean
 }

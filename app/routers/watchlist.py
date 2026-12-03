@@ -38,7 +38,7 @@ def add_watch(payload: WatchItemCreate, conn: Annotated[sqlite3.Connection, Depe
     dependencies=[Depends(require_token)],
 )
 def remove_watch(
-    symbol: Annotated[str, Path(pattern=r"^\d{6}$")],
+    symbol: Annotated[str, Path(pattern=r"^\d{5,6}$")],
     conn: Annotated[sqlite3.Connection, Depends(get_conn)],
 ) -> Response:
     if not trade_service.remove_watch(conn, symbol):

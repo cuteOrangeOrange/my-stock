@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Bar, SnapshotRow, Trade, TradeStats, WatchItem } from './types'
+import type {
+  Bar,
+  ScreenshotImportResult,
+  SignalPoint,
+  SignalStats,
+  SnapshotRow,
+  Trade,
+  TradeStats,
+  WatchItem,
+} from './types'
 import { api } from './api'
 import { Header } from './components/Header'
 import { WatchlistTable } from './components/WatchlistTable'
@@ -16,7 +25,15 @@ export default function App() {
   const [rows, setRows] = useState<SnapshotRow[]>([])
   const [selected, setSelected] = useState<string | null>(null)
   const [bars, setBars] = useState<Bar[]>([])
+  /** MA5×MA20 战法信号（后端按全量历史算好的买卖点）与胜率统计 */
+  const [signals, setSignals] = useState<SignalPoint[]>([])
+  const [signalStats, setSignalStats] = useState<SignalStats | null>(null)
   const [trades, setTrades] = useState<Trade[]>([])
+  /** 当前 K 线标的的全部交易，用来在图上打买 / 卖点 */
+  const [symbolTrades, setSymbolTrades] = useState<Trade[]>([])
+  const [tradeVersion, setTradeVersion] = useState(0)
+  const [tradeTotal, setTradeTotal] = useState(0)
+  const [tradeLimit, setTradeLimit] = useState(50)
   const [stats, setStats] = useState<TradeStats | null>(null)
   const [status, setStatus] = useState<'loading' | 'online' | 'offline'>('loading')
   const [banner, setBanner] = useState<string | null>(null)
@@ -26,37 +43,61 @@ export default function App() {
   const [chartVersion, setChartVersion] = useState(0)
   const [syncingSymbol, setSyncingSymbol] = useState<string | null>(null)
   const [diagnoseSymbol, setDiagnoseSymbol] = useState<string | null>(null)
+  // K 线显示窗口：0 = 全部历史；默认 3 年，选过就记住
+  const [range, setRange] = useState<number>(() => {
+    const saved = localStorage.getItem('my-stock:range')
+    const parsed = saved == null ? Number.NaN : Number(saved)
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 750
+  })
 
   const { theme, toggle: toggleTheme } = useTheme()
   const today = todayISO()
   const selectedName = watchlist.find((item) => item.symbol === selected)?.name ?? ''
 
+  // 不再只拉「今天」：默认最近 50 笔，按日期倒序，面板里按天分组展示
   const loadTrades = useCallback(async () => {
-    const [list, stat] = await Promise.all([api.trades(today, today, 50), api.stats(undefined, today)])
+    const [list, stat] = await Promise.all([
+      api.trades(undefined, undefined, tradeLimit),
+      api.stats(undefined, today),
+    ])
     setTrades(list.items)
+    setTradeTotal(list.total)
     setStats(stat)
-  }, [today])
+  }, [today, tradeLimit])
 
   const lastAutoSync = useRef(0)
   const refreshInFlight = useRef(false)
+  // 空标的补过数据的时刻：上游确实没数据（停牌/退市/代码错）时别每次刷新都全量重拉
+  const coldTriedAt = useRef<Record<string, number>>({})
 
   /** 收盘后若库里最新 K 线还停在上一个交易日，先补当天行情；返回给用户看的提示 */
   const syncIfStale = useCallback(async (symbols: string[]): Promise<string | null> => {
-    if (Date.now() - lastAutoSync.current < 60_000) return null
     try {
       const fresh = await api.freshness(symbols)
-      if (!fresh.needs_sync) return null
+      // 完全没有数据的标的（新加自选 / 截图导入）必须马上补，不受节流限制；
+      // 但同一只 10 分钟内只试一次，避免上游真没数据时每次刷新都全量重拉
+      const cold = (fresh.empty_symbols ?? []).filter(
+        (item) => Date.now() - (coldTriedAt.current[item] ?? 0) > 10 * 60_000,
+      )
+      const stale = fresh.stale_symbols ?? []
+      const targets = Array.from(new Set([...cold, ...stale]))
+      if (!targets.length) return null
+      if (!cold.length && Date.now() - lastAutoSync.current < 60_000) return null
+      for (const item of cold) coldTriedAt.current[item] = Date.now()
+
       lastAutoSync.current = Date.now()
-      const result = await api.sync(fresh.stale_symbols.length ? fresh.stale_symbols : symbols)
+      const result = await api.sync(targets)
       if (result.error > 0) {
         return `${result.error} 只标的同步失败（上游可能限流），稍后再点刷新试试`
+      }
+      if (cold.length) {
+        return `已拉取 ${cold.length} 只新标的的历史行情（${result.rows} 根）`
       }
       if (result.rows === 0) {
         // 没有新增说明已经是当天数据（或上游暂未放出），不打扰
         return null
       }
-      const done = fresh.stale_symbols.length || symbols.length
-      return `已同步 ${fresh.today} 收盘行情（${done} 只 / ${result.rows} 根）`
+      return `已同步 ${fresh.today} 收盘行情（${stale.length} 只 / ${result.rows} 根）`
     } catch {
       return null // 新鲜度检查失败不影响读库
     }
@@ -104,15 +145,20 @@ export default function App() {
   useEffect(() => {
     if (!selected) {
       setBars([])
+      setSignals([])
+      setSignalStats(null)
       return
     }
     let cancelled = false
     setChartLoading(true)
     setChartError(null)
     api
-      .bars(selected, 120)
+      .bars(selected, range)
       .then((series) => {
-        if (!cancelled) setBars(series.bars)
+        if (cancelled) return
+        setBars(series.bars)
+        setSignals(series.signals ?? [])
+        setSignalStats(series.signal_stats ?? null)
       })
       .catch((error) => {
         if (!cancelled) {
@@ -126,7 +172,27 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [selected, chartVersion])
+  }, [selected, chartVersion, range])
+
+  // 换标的 / 交易增删后，重拉该标的的全部成交用于 K 线打点
+  useEffect(() => {
+    if (!selected) {
+      setSymbolTrades([])
+      return
+    }
+    let cancelled = false
+    api
+      .trades(undefined, undefined, 500, selected)
+      .then((list) => {
+        if (!cancelled) setSymbolTrades(list.items.filter((item) => item.symbol === selected))
+      })
+      .catch(() => {
+        if (!cancelled) setSymbolTrades([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selected, tradeVersion, chartVersion])
 
   const lastDate = useMemo(() => {
     if (!rows.length) return bars.length ? bars[bars.length - 1].trade_date : null
@@ -167,25 +233,75 @@ export default function App() {
     await refresh()
   }
 
-  async function handleCreated(trade: Trade) {
-    setTrades((prev) => [trade, ...prev])
+  /** 截图批量导入后：自选可能新增，交易列表也变了，整体刷新一次 */
+  async function handleImported(result: ScreenshotImportResult) {
+    let syncNote = ''
+    if (result.watchlist_added) {
+      // 新入池的标的库里一行行情都没有，必须马上补，否则 K 线是空的
+      try {
+        const synced = await api.sync([result.symbol])
+        const failed = synced.results.find((item) => item.status === 'error')
+        syncNote = failed ? '，历史行情拉取失败，可点 K 线上的「立即同步」重试' : `，已补 ${synced.rows} 根日线`
+      } catch {
+        syncNote = '，历史行情拉取失败，可点 K 线上的「立即同步」重试'
+      }
+    }
+    await refresh()
+    setSelected(result.symbol)
+    const skippedNote = result.skipped_count
+      ? `，${result.skipped_count} 笔已在库里跳过`
+      : ''
+    setBanner(
+      `已从截图记录 ${result.created} 笔 ${result.symbol} ${result.name ?? ''}${skippedNote}${
+        result.watchlist_added ? '，并加入自选池' : ''
+      }${syncNote}`,
+    )
+  }
+
+  /** K 线空着时手动拉一次该标的的历史日线 */
+  async function handleSyncSymbol(target: string) {
+    setSyncingSymbol(target)
     try {
-      const stat = await api.stats(undefined, today)
-      setStats(stat)
+      const result = await api.sync([target])
+      const failed = result.results.find((item) => item.status === 'error')
+      if (failed) {
+        setBanner(`${target} 行情同步失败：${failed.error.slice(0, 160)}`)
+      } else if (result.rows === 0) {
+        setBanner(`${target} 上游没有返回数据（可能停牌、退市或代码有误）`)
+      } else {
+        setBanner(`${target} 已同步 ${result.rows} 根日线`)
+      }
+    } catch (error) {
+      setBanner(`${target} 行情同步失败：${error instanceof Error ? error.message : '未知错误'}`)
+    } finally {
+      setSyncingSymbol(null)
+    }
+    await refresh()
+  }
+
+  async function handleCreated(_trade: Trade) {
+    // 重新拉一次，保证按日期分组、计数和合计都跟库里一致
+    setTradeVersion((version) => version + 1)
+    try {
+      await loadTrades()
     } catch {
-      /* 统计刷新失败不影响录入结果 */
+      /* 列表刷新失败不影响录入结果 */
     }
   }
 
   async function handleDelete(id: number) {
     await api.deleteTrade(id)
     setTrades((prev) => prev.filter((trade) => trade.id !== id))
+    setTradeVersion((version) => version + 1)
     try {
-      const stat = await api.stats(undefined, today)
-      setStats(stat)
+      await loadTrades()
     } catch {
       /* 同上 */
     }
+  }
+
+  async function handleLoadMore() {
+    setTradeLimit((limit) => limit + 50)
   }
 
   return (
@@ -231,9 +347,19 @@ export default function App() {
               symbol={selected}
               name={selectedName}
               bars={bars}
+              trades={symbolTrades}
+              signals={signals}
+              signalStats={signalStats}
               loading={chartLoading}
               error={chartError}
               onDiagnose={setDiagnoseSymbol}
+              onSync={handleSyncSymbol}
+              syncing={syncingSymbol === selected}
+              range={range}
+              onRange={(value) => {
+                localStorage.setItem('my-stock:range', String(value))
+                setRange(value)
+              }}
             />
             <StatsPanel stats={stats} />
           </section>
@@ -246,8 +372,16 @@ export default function App() {
               rows={rows}
               positions={stats?.positions ?? []}
               onCreated={handleCreated}
+              onImported={handleImported}
             />
-            <TradeLog trades={trades} loading={refreshing} onDelete={handleDelete} />
+            <TradeLog
+              trades={trades}
+              total={tradeTotal}
+              loading={refreshing}
+              hasMore={trades.length < tradeTotal}
+              onDelete={handleDelete}
+              onLoadMore={() => void handleLoadMore()}
+            />
           </aside>
         </div>
 

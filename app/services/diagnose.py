@@ -38,11 +38,16 @@ from app.services.trades import _now
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_LOOKBACK = 180      # 用户选定的诊断窗口（约 8 个多月的日线）
+# 诊断窗口：一年（约 244 个交易日）。
+# 早期取 180，但模型看到的不是逐根 K 线而是浓缩指标，真正决定"视野"的是
+# 最长周期的均线与区间——180 根最长只到 MA60（约 3 个月），半年线 / 年线 /
+# 一年高低点这些中长线关键位全都算不出来，支撑压力就只剩短线级别。
+DEFAULT_LOOKBACK = 250
 MIN_BARS = 20               # 少于 20 根连 MA20 都没有，直接判数据不足
 FALLBACK_MODEL = "fallback(rule-based)"
 
-MA_WINDOWS = (5, 20, 60)
+# 均线窗口：短 / 中 / 长（半年线、年线）
+MA_WINDOWS = (5, 20, 60, 120, 250)
 
 
 class InsufficientData(RuntimeError):
@@ -103,7 +108,7 @@ SYSTEM_PROMPT = """你是一名严谨的 A 股技术面分析师，为会自己�
 
 硬性要求：
 1. 只使用给定数据（收盘、均线、成交量、区间高低点）。**不要**编造消息面、基本面、板块、主力资金或任何数据里没有的数字；
-2. 关键位必须来自数据中的真实价格（均线、区间高低点、整数关口需说明依据），最多支撑 3 个、压力 3 个；
+2. 关键位必须来自数据中的真实价格（MA5/20/60/120/250、20/60/120/250 日区间高低点，整数关口需说明依据），最多支撑 3 个、压力 3 个，长短周期各取其一更能说明结构；
 3. 数据不足或指标互相矛盾时，直说"趋势不明"或"数据不足以判断"，不要硬下结论；
 4. 不给"买入/卖出/加仓/减仓"这类操作指令，只描述结构特征与需要观察的信号；
 5. 语气克制、具体，禁止"注意风险""密切关注"这类空话；
@@ -160,11 +165,20 @@ def build_metrics(bars: list[dict[str, Any]]) -> dict[str, Any]:
 
     high20, low20 = window_high(False, 20), window_high(True, 20)
     high60, low60 = window_high(False, 60), window_high(True, 60)
+    high120, low120 = window_high(False, 120), window_high(True, 120)
+    high250, low250 = window_high(False, 250), window_high(True, 250)
 
     def ret(span: int) -> float | None:
-        if len(closes) <= span:
-            return None
-        return _pct(closes[-1], closes[-1 - span])
+        """区间涨跌幅。
+
+        窗口刚好等于 span 根时（例如 250 根窗口算「近 250 日」），
+        差一根才凑得满，就直接用窗口首根到最新一根，误差不超过 1 个交易日。
+        """
+        if len(closes) > span:
+            return _pct(closes[-1], closes[-1 - span])
+        if len(closes) >= 2:
+            return _pct(closes[-1], closes[0])
+        return None
 
     last_volume = latest.get("volume")
     prev5 = volumes[-6:-1] if len(volumes) >= 6 else volumes[:-1]
@@ -172,9 +186,23 @@ def build_metrics(bars: list[dict[str, Any]]) -> dict[str, Any]:
     vol_ma5, vol_ma20 = _mean(volumes[-5:]), _mean(volumes[-20:])
     volume_trend = round(vol_ma5 / vol_ma20, 2) if vol_ma5 and vol_ma20 else None
 
-    position = None
-    if high20 is not None and low20 is not None and high20 > low20 and close is not None:
-        position = round((close - low20) / (high20 - low20) * 100, 1)
+    def position_of(high: float | None, low: float | None) -> float | None:
+        if high is None or low is None or high <= low or close is None:
+            return None
+        return round((close - low) / (high - low) * 100, 1)
+
+    position = position_of(high20, low20)
+
+    # 一年内最大回撤：从区间内任意高点到其后的低点，衡量这只票自己的波动幅度
+    drawdown = None
+    peak: float | None = None
+    for value in closes:
+        if peak is None or value > peak:
+            peak = value
+        if peak:
+            drop = (value / peak - 1) * 100
+            drawdown = drop if drawdown is None else min(drawdown, drop)
+    drawdown = round(drawdown, 2) if drawdown is not None else None
 
     return {
         "bars": len(bars),
@@ -188,22 +216,39 @@ def build_metrics(bars: list[dict[str, Any]]) -> dict[str, Any]:
         "ma5": ma[5],
         "ma20": ma[20],
         "ma60": ma[60],
+        "ma120": ma[120],
+        "ma250": ma[250],
         "above_ma5": bool(close and ma[5] and close > ma[5]),
         "above_ma20": bool(close and ma[20] and close > ma[20]),
         "above_ma60": bool(close and ma[60] and close > ma[60]),
+        "above_ma120": bool(close and ma[120] and close > ma[120]),
+        "above_ma250": bool(close and ma[250] and close > ma[250]),
         "ma5_over_ma20": _pct(ma[5], ma[20]),
         "ma20_over_ma60": _pct(ma[20], ma[60]),
+        "ma60_over_ma120": _pct(ma[60], ma[120]),
+        "ma120_over_ma250": _pct(ma[120], ma[250]),
         "ret_5": ret(5),
         "ret_10": ret(10),
         "ret_20": ret(20),
         "ret_60": ret(60),
+        "ret_120": ret(120),
+        "ret_250": ret(250),
         "high_20": high20,
         "low_20": low20,
         "high_60": high60,
         "low_60": low60,
+        "high_120": high120,
+        "low_120": low120,
+        "high_250": high250,
+        "low_250": low250,
         "from_high_20": _pct(close, high20),
         "from_low_20": _pct(close, low20),
+        "from_high_250": _pct(close, high250),
+        "from_low_250": _pct(close, low250),
         "range_position_20": position,
+        "range_position_120": position_of(high120, low120),
+        "range_position_250": position_of(high250, low250),
+        "max_drawdown": drawdown,
         "volume": last_volume,
         "volume_ratio": volume_ratio,
         "volume_ma5": vol_ma5,
@@ -234,19 +279,30 @@ def render_metrics_text(metrics: dict[str, Any], name: str | None) -> str:
         f"换手率 {num(metrics['turnover'], '%')}，振幅 {num(metrics['amplitude_ma20'], '%')}（近 20 日均值）",
         "",
         "【均线】",
-        f"MA5 {num(metrics['ma5'])} / MA20 {num(metrics['ma20'])} / MA60 {num(metrics['ma60'])}",
+        f"MA5 {num(metrics['ma5'])} / MA20 {num(metrics['ma20'])} / MA60 {num(metrics['ma60'])} / "
+        f"MA120 {num(metrics['ma120'])} / MA250 {num(metrics['ma250'])}",
         f"收盘站上 MA5: {'是' if metrics['above_ma5'] else '否'}，"
         f"站上 MA20: {'是' if metrics['above_ma20'] else '否'}，"
-        f"站上 MA60: {'是' if metrics['above_ma60'] else '否'}",
-        f"MA5 相对 MA20 {num(metrics['ma5_over_ma20'], '%')}，MA20 相对 MA60 {num(metrics['ma20_over_ma60'], '%')}",
+        f"站上 MA60: {'是' if metrics['above_ma60'] else '否'}，"
+        f"站上 MA120: {'是' if metrics['above_ma120'] else '否'}，"
+        f"站上 MA250（年线）: {'是' if metrics['above_ma250'] else '否'}",
+        f"MA5 相对 MA20 {num(metrics['ma5_over_ma20'], '%')}，MA20 相对 MA60 {num(metrics['ma20_over_ma60'], '%')}，"
+        f"MA60 相对 MA120 {num(metrics['ma60_over_ma120'], '%')}，MA120 相对 MA250 {num(metrics['ma120_over_ma250'], '%')}",
         "",
         "【区间与涨跌】",
         f"近 5 日 {num(metrics['ret_5'], '%')}，近 10 日 {num(metrics['ret_10'], '%')}，"
-        f"近 20 日 {num(metrics['ret_20'], '%')}，近 60 日 {num(metrics['ret_60'], '%')}",
+        f"近 20 日 {num(metrics['ret_20'], '%')}，近 60 日 {num(metrics['ret_60'], '%')}，"
+        f"近 120 日 {num(metrics['ret_120'], '%')}，近 250 日 {num(metrics['ret_250'], '%')}",
         f"20 日区间 {num(metrics['low_20'])} ~ {num(metrics['high_20'])}，"
-        f"当前距 20 日高点 {num(metrics['from_high_20'], '%')}、距 20 日低点 {num(metrics['from_low_20'], '%')}，"
-        f"位于 20 日区间 {num(metrics['range_position_20'], '%')} 分位",
+        f"当前位置 {num(metrics['range_position_20'], '%')} 分位，"
+        f"距 20 日高点 {num(metrics['from_high_20'], '%')}、距 20 日低点 {num(metrics['from_low_20'], '%')}",
         f"60 日区间 {num(metrics['low_60'])} ~ {num(metrics['high_60'])}",
+        f"120 日区间 {num(metrics['low_120'])} ~ {num(metrics['high_120'])}，"
+        f"当前位置 {num(metrics['range_position_120'], '%')} 分位",
+        f"250 日区间（近一年）{num(metrics['low_250'])} ~ {num(metrics['high_250'])}，"
+        f"当前位置 {num(metrics['range_position_250'], '%')} 分位，"
+        f"距一年高点 {num(metrics['from_high_250'], '%')}、距一年低点 {num(metrics['from_low_250'], '%')}",
+        f"窗口内最大回撤 {num(metrics['max_drawdown'], '%')}",
         "",
         "【量能】",
         f"最新成交量 {num(metrics['volume'])}（手），量比（对前 5 日均量）{num(metrics['volume_ratio'])}，"
@@ -280,14 +336,21 @@ def build_fallback(metrics: dict[str, Any], reason: str) -> DiagnosisPayload:
     close = metrics.get("close")
     ma5, ma20, ma60 = metrics.get("ma5"), metrics.get("ma20"), metrics.get("ma60")
 
-    above = [name for name, value in (("MA5", ma5), ("MA20", ma20), ("MA60", ma60))
-             if close and value and close > value]
-    below = [name for name, value in (("MA5", ma5), ("MA20", ma20), ("MA60", ma60))
-             if close and value and close <= value]
+    ma120, ma250 = metrics.get("ma120"), metrics.get("ma250")
+    pairs = (
+        ("MA5", ma5), ("MA20", ma20), ("MA60", ma60),
+        ("MA120", ma120), ("MA250", ma250),
+    )
+    above = [name for name, value in pairs if close and value and close > value]
+    below = [name for name, value in pairs if close and value and close <= value]
 
-    if len(above) == 3:
+    if len(above) == len(pairs):
+        label, strength = "上升趋势", "强"
+    elif len(below) == len(pairs):
+        label, strength = "下降趋势", "强"
+    elif len(above) >= 3:
         label, strength = "上升趋势", "中"
-    elif len(below) == 3:
+    elif len(below) >= 3:
         label, strength = "下降趋势", "中"
     elif metrics.get("ret_20") is not None and abs(metrics["ret_20"]) < 3:
         label, strength = "震荡整理", "弱"
@@ -304,20 +367,24 @@ def build_fallback(metrics: dict[str, Any], reason: str) -> DiagnosisPayload:
 
     support = [
         Level(price=value, label=name, reason="均线支撑")
-        for name, value in (("MA20", ma20), ("MA5", ma5), ("MA60", ma60))
+        for name, value in (("MA20", ma20), ("MA5", ma5), ("MA60", ma60), ("MA120", ma120), ("MA250", ma250))
         if value and close and value < close
-    ][:2]
+    ][:3]
     if metrics.get("low_20"):
         support.append(Level(price=metrics["low_20"], label="20 日低点", reason="近期区间下沿"))
+    if metrics.get("low_250"):
+        support.append(Level(price=metrics["low_250"], label="一年低点", reason="一年区间下沿"))
     resistance = [
         Level(price=value, label=name, reason="均线压力")
-        for name, value in (("MA20", ma20), ("MA60", ma60))
+        for name, value in (("MA20", ma20), ("MA60", ma60), ("MA120", ma120), ("MA250", ma250))
         if value and close and value > close
-    ][:2]
+    ][:3]
     if metrics.get("high_20"):
         resistance.append(Level(price=metrics["high_20"], label="20 日高点", reason="近期区间上沿"))
     if metrics.get("high_60"):
         resistance.append(Level(price=metrics["high_60"], label="60 日高点", reason="中期区间上沿"))
+    if metrics.get("high_250"):
+        resistance.append(Level(price=metrics["high_250"], label="一年高点", reason="一年区间上沿"))
 
     ratio = metrics.get("volume_ratio")
     if ratio is None:
@@ -450,7 +517,9 @@ def diagnose(
     if not refresh:
         for candidate_model in cache_models:
             cached = load_cached(conn, symbol, trade_date, candidate_model)
-            if not cached:
+            # 缓存是用多少根日线算的，必须和这次窗口一致；
+            # 否则改了 lookback 还继续返回按旧窗口算出的结论。
+            if not cached or cached.get("bars") != metrics["bars"]:
                 continue
             return DiagnosisResult(
                 symbol=symbol,

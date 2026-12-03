@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Symbol = Annotated_str = str
-SYMBOL_PATTERN = re.compile(r"^\d{6}$")
+SYMBOL_PATTERN = re.compile(r"^\d{5,6}$")  # 6 位 A 股 / 5 位港股
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_PATTERN = re.compile(r"^\d{2}:\d{2}(:\d{2})?$")
 
@@ -17,9 +17,11 @@ TIME_PATTERN = re.compile(r"^\d{2}:\d{2}(:\d{2})?$")
 def _check_symbol(value: str) -> str:
     token = str(value).strip()
     digits = "".join(ch for ch in token if ch.isdigit())
-    if len(digits) != 6:
-        raise ValueError("股票代码需为 6 位数字，如 600519")
-    return digits
+    if len(digits) == 5:                      # 港股：00700
+        return digits
+    if len(digits) == 6:                      # A 股：600519
+        return digits
+    raise ValueError("股票代码需为 6 位 A 股（如 600519）或 5 位港股（如 00700）")
 
 
 class TradeCreate(BaseModel):
@@ -63,6 +65,64 @@ class TradeCreate(BaseModel):
         if not TIME_PATTERN.match(value):
             raise ValueError("trade_time 格式应为 HH:MM 或 HH:MM:SS")
         return value
+
+
+class ScreenshotTrade(BaseModel):
+    """单笔成交（来自交割单截图，或用户在前端修正后的值）。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    side: Literal["buy", "sell"]
+    trade_date: str
+    trade_time: str | None = None
+    price: float = Field(gt=0)
+    quantity: int = Field(gt=0)
+    fee: float = Field(default=0.0, ge=0)
+    amount: float | None = Field(default=None, description="成交金额，仅回显用")
+    duplicate_of: int | None = Field(
+        default=None, description="命中库里已有成交时，那条记录的 id（仅回显用）"
+    )
+
+    @field_validator("trade_date")
+    @classmethod
+    def _date(cls, value: str) -> str:
+        token = str(value).strip()
+        if not DATE_PATTERN.match(token):
+            raise ValueError("成交日期需为 YYYY-MM-DD")
+        try:
+            date.fromisoformat(token)
+        except ValueError as exc:
+            raise ValueError("成交日期不是合法日期") from exc
+        return token
+
+    @field_validator("trade_time")
+    @classmethod
+    def _time(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        token = str(value).strip()
+        if not TIME_PATTERN.match(token):
+            raise ValueError("成交时间需为 HH:MM 或 HH:MM:SS")
+        return token
+
+
+class ScreenshotImport(BaseModel):
+    """把识别出来的多笔成交一次性入库。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(description="6 位股票代码")
+    name: str | None = Field(default=None, max_length=32)
+    trades: list[ScreenshotTrade] = Field(min_length=1, description="至少一笔成交")
+    add_to_watchlist: bool = Field(default=True, description="不在自选池时自动加入")
+    skip_duplicates: bool = Field(
+        default=True, description="库里已存在的同一笔成交直接跳过，避免重复导入"
+    )
+
+    @field_validator("symbol")
+    @classmethod
+    def _symbol(cls, value: str) -> str:
+        return _check_symbol(value)
 
 
 class TradeUpdate(BaseModel):
@@ -132,6 +192,10 @@ class QuoteSeries(BaseModel):
     start: str | None = None
     end: str | None = None
     bars: list[dict[str, Any]]
+    #: 战法信号（MA5 上穿 MA20 = 买，下穿 = 卖），按**全量历史**计算
+    signals: list[dict[str, Any]] | None = None
+    #: 该战法的历史胜率统计（配对收益率、胜率、与买入持有对比等）
+    signal_stats: dict[str, Any] | None = None
 
 
 class WatchItemCreate(BaseModel):
