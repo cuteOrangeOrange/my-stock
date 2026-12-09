@@ -226,6 +226,50 @@ export interface TagStats {
   untagged: TagScore | null
 }
 
+/** FIFO 配对出的一段：一笔买入批次 ↔ 一笔卖出（一笔卖出平多批就有多段） */
+export interface TradePair {
+  buy_id: number
+  buy_date: string
+  buy_time: string | null
+  buy_price: number
+  sell_id: number
+  sell_date: string
+  sell_time: string | null
+  sell_price: number
+  quantity: number
+  unit_cost: number
+  pnl: number
+  pnl_pct: number | null
+  hold_days: number | null
+  tags: string[]
+}
+
+export interface PairSummary {
+  closed_count: number
+  wins: number
+  losses: number
+  win_rate: number | null
+  realized_pnl: number
+  avg_pnl_pct: number | null
+  best_pct: number | null
+  worst_pct: number | null
+}
+
+/** GET /api/trades/pairs 的返回：K 线连线用 */
+export interface TradePairs {
+  symbol: string
+  pairs: TradePair[]
+  open_lots: {
+    buy_id: number
+    buy_date: string
+    quantity: number
+    unit_cost: number
+    cost: number
+    tags: string[]
+  }[]
+  summary: PairSummary
+}
+
 /** POST /api/quotes/sync 的单只结果 */
 export interface SyncItem {
   symbol: string

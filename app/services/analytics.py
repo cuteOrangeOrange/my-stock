@@ -8,6 +8,7 @@ A 股同一标的会多次加仓/减仓，加权平均法无法回答"哪一笔�
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from datetime import date
 from typing import Any, Iterable
 
 
@@ -69,6 +70,166 @@ def fifo_match(trades: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             "pnl_pct": round((price / cost_basis - 1) * 100, 2) if cost_basis else None,
         })
     return results
+
+
+def fifo_segments(
+    trades: Iterable[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """FIFO 配对，按「卖出 × 买入批次」切片返回，带上两端价格与买入标签。
+
+    和 `fifo_match()` 的区别：`fifo_match()` 只回答「这笔卖出赚了多少」，配对完
+    就把买入批次丢了；这里要回答「这笔卖出平掉的是哪几笔买入、各赚多少」——
+    K 线要把买卖点连成一条线，必须拿到每一段的两个端点（日期 + 价格）。
+
+    返回 `(closed, open_lots)`：`closed` 每段都带 `buy_id/sell_id` 与 `pnl/pnl_pct`，
+    `open_lots` 是还没卖掉的买入批次，用来在图上标「持仓中」。
+    """
+    lots: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+    closed: list[dict[str, Any]] = []
+
+    ordered = sorted(
+        trades,
+        key=lambda t: (t["symbol"], t["trade_date"], t.get("trade_time") or "", t["id"]),
+    )
+    for trade in ordered:
+        symbol = trade["symbol"]
+        quantity = int(trade["quantity"])
+        price = float(trade["price"])
+        fee = float(trade.get("fee") or 0)
+        bucket = lots[symbol]
+
+        if trade["side"] == "buy":
+            unit_fee = fee / quantity if quantity else 0.0
+            bucket.append(
+                {
+                    "symbol": symbol,
+                    "quantity": quantity,
+                    "unit_cost": price + unit_fee,
+                    "buy_id": trade["id"],
+                    "buy_date": trade["trade_date"],
+                    "buy_time": trade.get("trade_time"),
+                    "buy_price": price,
+                    "tags": [str(tag) for tag in (trade.get("tags") or [])],
+                }
+            )
+            continue
+
+        remaining = quantity
+        matched = 0
+        portions: list[tuple[dict[str, Any], int, float]] = []
+        while remaining > 0 and bucket:
+            lot = bucket[0]
+            take = min(remaining, lot["quantity"])
+            cost = take * lot["unit_cost"]
+            portions.append((lot, take, cost))
+            matched += take
+            remaining -= take
+            lot["quantity"] -= take
+            if lot["quantity"] <= 0:
+                bucket.popleft()
+
+        # 卖空 / 数据不全（卖了但没有对应买入）时不做假设，直接跳过
+        if matched == 0:
+            continue
+
+        matched_fee = fee * (matched / quantity) if quantity else 0.0
+        for lot, take, cost in portions:
+            # 逐股结算：手续费按股数摊。不能按成本占比分收入——那会把便宜批次的
+            # 利润摊给贵批次，连线上的收益率就失真了。
+            fee_share = matched_fee * (take / matched) if matched else 0.0
+            closed.append(
+                {
+                    "symbol": symbol,
+                    "buy_id": lot["buy_id"],
+                    "buy_date": lot["buy_date"],
+                    "buy_time": lot.get("buy_time"),
+                    "buy_price": lot["buy_price"],
+                    "sell_id": trade["id"],
+                    "sell_date": trade["trade_date"],
+                    "sell_time": trade.get("trade_time"),
+                    "sell_price": price,
+                    "quantity": take,
+                    "unit_cost": round(lot["unit_cost"], 4),
+                    "cost": round(cost, 2),
+                    "pnl": round(take * price - cost - fee_share, 2),
+                    "pnl_pct": round((price / lot["unit_cost"] - 1) * 100, 2),
+                    "hold_days": _days_between(lot["buy_date"], trade["trade_date"]),
+                    "tags": lot["tags"],
+                }
+            )
+
+    open_lots = [lot for bucket in lots.values() for lot in bucket if lot["quantity"] > 0]
+    return closed, open_lots
+
+
+def _days_between(start: str, end: str) -> int | None:
+    try:
+        return (date.fromisoformat(end) - date.fromisoformat(start)).days
+    except (TypeError, ValueError):
+        return None
+
+
+def pair_trades(conn, symbol: str) -> dict[str, Any]:
+    """某只标的的 FIFO 配对结果，给 K 线连线和点选定位用。
+
+    取的是该标的**全部**成交，不按日期截断：只取窗口内的话，窗口开始前买的仓
+    会被当成「卖了却没有对应买入」，连线就断了。
+    """
+    from app.services.trades import trades_for_symbol
+
+    trades = trades_for_symbol(conn, symbol)
+    closed, open_lots = fifo_segments(trades)
+
+    pairs = [
+        {
+            "buy_id": item["buy_id"],
+            "buy_date": item["buy_date"],
+            "buy_time": item["buy_time"],
+            "buy_price": item["buy_price"],
+            "sell_id": item["sell_id"],
+            "sell_date": item["sell_date"],
+            "sell_time": item["sell_time"],
+            "sell_price": item["sell_price"],
+            "quantity": item["quantity"],
+            "unit_cost": item["unit_cost"],
+            "pnl": item["pnl"],
+            "pnl_pct": item["pnl_pct"],
+            "hold_days": item["hold_days"],
+            "tags": item["tags"],
+        }
+        for item in sorted(closed, key=lambda row: (row["sell_date"], row["buy_date"], row["buy_id"]))
+    ]
+
+    wins = [item for item in pairs if item["pnl"] > 0]
+    losses = [item for item in pairs if item["pnl"] < 0]
+    closed_count = len(wins) + len(losses)
+    pcts = [item["pnl_pct"] for item in pairs if item["pnl_pct"] is not None]
+
+    return {
+        "symbol": symbol,
+        "pairs": pairs,
+        "open_lots": [
+            {
+                "buy_id": lot["buy_id"],
+                "buy_date": lot["buy_date"],
+                "quantity": lot["quantity"],
+                "unit_cost": round(lot["unit_cost"], 4),
+                "cost": round(lot["quantity"] * lot["unit_cost"], 2),
+                "tags": lot["tags"],
+            }
+            for lot in sorted(open_lots, key=lambda row: (row["buy_date"], row["buy_id"]))
+        ],
+        "summary": {
+            "closed_count": closed_count,
+            "wins": len(wins),
+            "losses": len(losses),
+            "win_rate": round(len(wins) / closed_count, 4) if closed_count else None,
+            "realized_pnl": round(sum(item["pnl"] for item in pairs), 2),
+            "avg_pnl_pct": round(sum(pcts) / len(pcts), 2) if pcts else None,
+            "best_pct": max(pcts) if pcts else None,
+            "worst_pct": min(pcts) if pcts else None,
+        },
+    }
 
 
 def summarize(conn, start: str | None = None, end: str | None = None) -> dict[str, Any]:

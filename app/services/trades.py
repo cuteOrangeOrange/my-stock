@@ -192,6 +192,20 @@ def find_duplicate(
     return None, ""
 
 
+def trades_for_symbol(conn: sqlite3.Connection, symbol: str) -> list[dict[str, Any]]:
+    """某只标的的全部成交（含已软删除之外的），按时间正序。
+
+    FIFO 配对必须吃全量：只取窗口内的成交，窗口前买的仓会被当成
+    「卖了却没有对应买入」，K 线上的连线就断了。
+    """
+    rows = conn.execute(
+        "SELECT * FROM trade_log WHERE deleted_at IS NULL AND symbol = ? "
+        "ORDER BY trade_date ASC, COALESCE(trade_time, '') ASC, id ASC",
+        (symbol,),
+    ).fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
 def all_trades_for_stats(
     conn: sqlite3.Connection, *, start: str | None = None, end: str | None = None
 ) -> list[dict[str, Any]]:

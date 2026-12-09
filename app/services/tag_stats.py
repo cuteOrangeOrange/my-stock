@@ -1,9 +1,10 @@
 """按「买入逻辑标签」拆战绩：哪套战法真的赚钱。
 
-为什么要单独一个模块，而不是在 `analytics.summarize` 里加一段：
+为什么不复用 `analytics.summarize`：
 `fifo_match()` 只关心「这笔卖出赚了多少」，配对完就把买入批次丢了；
-要按标签归因，必须在 FIFO 里**记住每个买入批次带着哪些标签**，
-卖出时把盈亏按成本比例摊回这些批次。这是两套数据结构，硬塞进 summarise 会互相拖累。
+要按标签归因，必须在 FIFO 里**记住每个买入批次带着哪些标签**。
+带标签的逐批切片现在叫 `analytics.fifo_segments()`（K 线的配对连线也用同一份），
+本模块只在它之上做「按标签合并 + 汇总」这层统计。
 
 口径：
 - 只按**买入侧**的标签归因。卖出时勾的标签不参与（一笔卖出可能同时平掉多个标签的仓位，
@@ -18,8 +19,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections import defaultdict, deque
-from datetime import date
+from collections import defaultdict
 from typing import Any, Iterable
 
 #: 少于这个平仓样本数，胜率只能当参考（看板里标灰）
@@ -29,95 +29,21 @@ MIN_SAMPLE = 5
 UNTAGGED = "未打标签"
 
 
-def _days_between(start: str, end: str) -> int | None:
-    try:
-        return (date.fromisoformat(end) - date.fromisoformat(start)).days
-    except (TypeError, ValueError):
-        return None
-
-
 def fifo_with_tags(
     trades: Iterable[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """FIFO 配对，并把买入标签带到平仓结果上。
 
+    实现放在 `analytics.fifo_segments()`——K 线的配对连线和这里需要的是同一份
+    「卖出 × 买入批次」切片，逻辑只留一份，口径才不会两边跑偏。
+
     返回 `(closed, open_lots)`：
     - `closed`：每段「卖出 × 买入批次」，带 `tags` / `pnl` / `pnl_pct` / `hold_days`；
     - `open_lots`：还没卖掉的买入批次（带标签与成本），用来算未平仓的笔数。
     """
-    lots: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
-    closed: list[dict[str, Any]] = []
+    from app.services.analytics import fifo_segments
 
-    ordered = sorted(
-        trades,
-        key=lambda t: (t["symbol"], t["trade_date"], t.get("trade_time") or "", t["id"]),
-    )
-    for trade in ordered:
-        symbol = trade["symbol"]
-        quantity = int(trade["quantity"])
-        price = float(trade["price"])
-        fee = float(trade.get("fee") or 0)
-        bucket = lots[symbol]
-
-        if trade["side"] == "buy":
-            unit_fee = fee / quantity if quantity else 0.0
-            bucket.append(
-                {
-                    "symbol": symbol,
-                    "quantity": quantity,
-                    "unit_cost": price + unit_fee,
-                    "buy_id": trade["id"],
-                    "buy_date": trade["trade_date"],
-                    "tags": [str(tag) for tag in (trade.get("tags") or [])],
-                }
-            )
-            continue
-
-        remaining = quantity
-        matched = 0
-        total_cost = 0.0
-        portions: list[tuple[dict[str, Any], int, float]] = []
-        while remaining > 0 and bucket:
-            lot = bucket[0]
-            take = min(remaining, lot["quantity"])
-            cost = take * lot["unit_cost"]
-            portions.append((lot, take, cost))
-            total_cost += cost
-            matched += take
-            lot["quantity"] -= take
-            remaining -= take
-            if lot["quantity"] <= 0:
-                bucket.popleft()
-
-        # 卖空 / 数据不全（卖了但没有对应买入）时不做假设，直接跳过
-        if matched == 0:
-            continue
-
-        matched_fee = fee * (matched / quantity)
-        for lot, take, cost in portions:
-            # 逐股结算：这笔卖出分到该批次 take 股，按「卖价 - 该批成本」算，
-            # 手续费按股数摊。不能按成本占比分收入——那会把便宜批次的利润
-            # 摊给贵批次，归因出来的战法盈亏就失真了。
-            fee_share = matched_fee * (take / matched) if matched else 0.0
-            portion_pnl = take * price - cost - fee_share
-            closed.append(
-                {
-                    "symbol": symbol,
-                    "sell_id": trade["id"],
-                    "sell_date": trade["trade_date"],
-                    "buy_id": lot["buy_id"],
-                    "buy_date": lot["buy_date"],
-                    "quantity": take,
-                    "cost": round(cost, 2),
-                    "pnl": round(portion_pnl, 2),
-                    "pnl_pct": round((price / lot["unit_cost"] - 1) * 100, 2),
-                    "hold_days": _days_between(lot["buy_date"], trade["trade_date"]),
-                    "tags": lot["tags"],
-                }
-            )
-
-    open_lots = [lot for bucket in lots.values() for lot in bucket if lot["quantity"] > 0]
-    return closed, open_lots
+    return fifo_segments(trades)
 
 
 def _merge_by_sell_tag(closed: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

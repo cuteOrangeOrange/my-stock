@@ -28,6 +28,14 @@ router = APIRouter(prefix="/api/trades", tags=["trades"])
 TradeId = Annotated[int, Path(ge=1, description="交易日志 ID")]
 
 
+@router.get("/pairs", summary="FIFO 买卖配对（K 线连线与点选定位用）")
+def get_pairs(
+    conn: Annotated[sqlite3.Connection, Depends(get_conn)],
+    symbol: str = Query(pattern=r"^\d{5,6}$", description="6 位 A 股 / 5 位港股代码"),
+) -> dict[str, Any]:
+    return analytics.pair_trades(conn, symbol)
+
+
 @router.get("/stats", summary="交易统计（FIFO 已实现盈亏、胜率、持仓）")
 def get_stats(
     conn: Annotated[sqlite3.Connection, Depends(get_conn)],

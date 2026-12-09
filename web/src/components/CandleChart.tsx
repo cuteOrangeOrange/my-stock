@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import type { Bar, SignalPoint, SignalStats, Trade } from '../types'
+import type { Bar, PairSummary, SignalPoint, SignalStats, Trade, TradePair } from '../types'
 import { fmtAmount, fmtPct, fmtPrice, fmtVolume, shortDate, trendColor } from '../lib/format'
 import { useElementSize } from '../hooks/useElementSize'
 import { Card, CardHeader } from './ui'
@@ -10,6 +10,14 @@ interface Props {
   bars: Bar[]
   /** 当前标的的成交记录：按 trade_date 对齐到蜡烛上打 B / S */
   trades?: Trade[]
+  /** FIFO 配对结果：把买入批次和它的卖出连成一条线，并在卖点旁标收益率 */
+  pairs?: TradePair[]
+  /** 配对汇总（胜率 / 已实现盈亏），放在图例里 */
+  pairSummary?: PairSummary | null
+  /** 点 B/S 标记：定位到右侧交易记录 */
+  onSelectTrade?: (id: number) => void
+  /** 当前被定位的成交 id：标记加一圈高亮 */
+  focusTradeId?: number | null
   /** MA5×MA20 战法信号（后端按全量历史算好，前端只负责画） */
   signals?: SignalPoint[]
   /** 该战法的历史胜率统计 */
@@ -44,6 +52,10 @@ export function CandleChart({
   name,
   bars,
   trades = [],
+  pairs = [],
+  pairSummary = null,
+  onSelectTrade,
+  focusTradeId = null,
   signals = [],
   signalStats = null,
   loading,
@@ -160,14 +172,31 @@ export function CandleChart({
       else clusters.set(key, { index, side: trade.side, trades: [trade] })
     }
 
+    // 卖出点收益率：按「这笔卖出整体」算（总盈亏 ÷ 总成本）；一个卖点平多批也只出一个数
+    const sellStats = new Map<number, { pnl: number; cost: number }>()
+    for (const pair of pairs) {
+      const stat = sellStats.get(pair.sell_id) ?? { pnl: 0, cost: 0 }
+      stat.pnl += pair.pnl
+      stat.cost += pair.unit_cost * pair.quantity
+      sellStats.set(pair.sell_id, stat)
+    }
+
     const tradeMarks: {
       key: string
       index: number
       x: number
       side: 'buy' | 'sell'
-      dots: number[]
+      /** 每个圆点带成交 id：点它就能定位到右侧那条记录 */
+      dots: { y: number; id: number }[]
       labelY: number
       label: string
+      /** 卖点旁的收益率，如「−1.2%」；买点没有 */
+      pctText: string | null
+      pctTone: 'up' | 'down' | 'flat'
+      /** 太密（3 年视图）时不出收益率，只留字母，细节走 hover 浮层 */
+      showPct: boolean
+      labelX: number
+      labelAnchor: 'middle' | 'end'
       anchorY: number
       title: string
     }[] = []
@@ -175,14 +204,15 @@ export function CandleChart({
       const cx = x(cluster.index)
       const bar = bars[cluster.index]
       const dots = cluster.trades
-        .map((trade) => clampY(yPrice(trade.price)))
-        .sort((a, b) => a - b)
+        .map((trade) => ({ y: clampY(yPrice(trade.price)), id: trade.id }))
+        .sort((a, b) => a.y - b.y)
       const edge =
         cluster.side === 'buy'
           ? clampY(yPrice(bar?.low ?? cluster.trades[0].price))
           : clampY(yPrice(bar?.high ?? cluster.trades[0].price))
       // 买点标在下影线外，卖点标在上影线外，避免压住蜡烛实体
-      const anchorY = cluster.side === 'buy' ? Math.max(edge, ...dots) : Math.min(edge, ...dots)
+      const dotYs = dots.map((dot) => dot.y)
+      const anchorY = cluster.side === 'buy' ? Math.max(edge, ...dotYs) : Math.min(edge, ...dotYs)
       const labelY = Math.min(
         priceBottom - 4,
         Math.max(priceTop + 8, anchorY + (cluster.side === 'buy' ? 13 : -13)),
@@ -193,6 +223,25 @@ export function CandleChart({
           : cluster.side === 'buy'
             ? 'B'
             : 'S'
+      let pctText: string | null = null
+      let pctTone: 'up' | 'down' | 'flat' = 'flat'
+      if (cluster.side === 'sell') {
+        let pnl = 0
+        let cost = 0
+        for (const trade of cluster.trades) {
+          const stat = sellStats.get(trade.id)
+          if (stat) {
+            pnl += stat.pnl
+            cost += stat.cost
+          }
+        }
+        if (cost > 0) {
+          const pct = (pnl / cost) * 100
+          const abs = Math.abs(pct)
+          pctText = `${pct > 0 ? '+' : pct < 0 ? '−' : ''}${abs.toFixed(abs >= 100 ? 0 : 1)}%`
+          pctTone = pct > 0 ? 'up' : pct < 0 ? 'down' : 'flat'
+        }
+      }
       const title = cluster.trades
         .map(
           (trade) =>
@@ -211,27 +260,132 @@ export function CandleChart({
         dots,
         labelY,
         label,
+        pctText,
+        pctTone,
+        showPct: slot >= 5,
+        labelX: cx,
+        labelAnchor: 'middle',
         anchorY,
         title,
       })
     })
 
-    // 同一方向的标记如果挤在相邻几根蜡烛上，标签会互相重叠：按邻近程度往下/往上错一级
-    for (const side of ['buy', 'sell'] as const) {
+    // 标签排位：卖点标签后面挂了收益率（「S2 −1.4%」），宽度是单个字母的两倍多，
+    // 光按「相邻几根蜡烛」错级不够，而且原来只往上错，撞到价格区顶边会被 clamp 到同一行，
+    // 601985 在 6 月视图就出现了 S / S2 两个百分比叠在一起。
+    // 改成贪心：从离标记最近的一行开始找空位，被占就往外挪，撞到上下边界就翻向另一侧。
+    const labelWidth = (mark: (typeof tradeMarks)[number]) =>
+      mark.label.length * 6.2 + (mark.showPct && mark.pctText ? 4 + mark.pctText.length * 5.4 : 0)
+    const placedLabels: { x: number; y: number; w: number }[] = []
+    // 卖点先排（信息多），买点再让位：两侧共用一个占位表，避免 B 和 S 互相压住
+    for (const side of ['sell', 'buy'] as const) {
       const list = tradeMarks.filter((mark) => mark.side === side).sort((a, b) => a.index - b.index)
-      let rank = 0
-      let prevIndex = Number.NEGATIVE_INFINITY
+      const dir = side === 'buy' ? 1 : -1
       for (const mark of list) {
-        rank = mark.index - prevIndex <= 2 ? rank + 1 : 0
-        prevIndex = mark.index
-        if (rank > 0) {
-          mark.labelY = Math.min(
-            priceBottom - 4,
-            Math.max(priceTop + 8, mark.labelY + (side === 'buy' ? 1 : -1) * rank * 11),
+        const w = labelWidth(mark)
+        // 贴右边轴时改成右对齐向左排，别把数字顶到价格轴上
+        const flip = mark.x + w / 2 > chartWidth - PAD.right - 1
+        mark.labelAnchor = flip ? 'end' : 'middle'
+        mark.labelX = flip ? mark.x - 3 : mark.x
+        const xEff = flip ? mark.labelX - w / 2 : mark.x
+        const rows: number[] = []
+        for (let k = 0; k < 5; k += 1) {
+          rows.push(mark.anchorY + dir * (13 + k * 14))
+          rows.push(mark.anchorY - dir * (13 + k * 14))
+        }
+        const fits = (cand: number) =>
+          cand >= priceTop + 8 &&
+          cand <= (side === 'buy' ? priceBottom - 4 : priceTop + (priceBottom - priceTop) * 0.62) &&
+          !placedLabels.some(
+            (p) => Math.abs(p.y - cand) < 11.5 && Math.abs(p.x - xEff) < (p.w + w) / 2 + 3,
+          )
+        let y = rows.find(fits)
+        if (y === undefined) {
+          // 实在没地方（成交簇挤满整屏），退回最近的一行，宁可压一点也不丢信息
+          y = Math.min(
+            side === 'buy' ? priceBottom - 4 : priceTop + (priceBottom - priceTop) * 0.62,
+            Math.max(priceTop + 8, mark.anchorY + dir * 13),
           )
         }
+        mark.labelY = y
+        placedLabels.push({ x: xEff, y, w })
       }
     }
+
+    // ---- FIFO 配对连线：买入批次 ↔ 它被卖掉的那笔卖出，盈利红虚线、亏损绿虚线 ----
+    // 同一天买入的多批、被同一笔卖出平掉时，线会完全重合：按「买点 × 卖点」合并成一条，
+    // 否则一天分三次建仓、一次减仓就能画出三条一模一样的线，图上全是毛。
+    // 收益率按「这笔卖出整体」算（总盈亏 ÷ 总成本），一个卖点只标一个百分比。
+    const linkGroups = new Map<
+      string,
+      {
+        buyIndex: number
+        sellIndex: number
+        buyDate: string
+        sellDate: string
+        buyAmount: number
+        sellAmount: number
+        quantity: number
+        cost: number
+        pnl: number
+        lots: number
+        buyIds: number[]
+        sellIds: number[]
+      }
+    >()
+    for (const pair of pairs) {
+      const buyIndex = alignIndex(pair.buy_date)
+      const sellIndex = alignIndex(pair.sell_date)
+      // 两端都在窗口里才连线；买点在窗口左侧之外时只保留卖点标记，不画半截线
+      if (buyIndex < 0 || sellIndex < 0) continue
+      const key = `${buyIndex}-${sellIndex}`
+      const link = linkGroups.get(key) ?? {
+        buyIndex,
+        sellIndex,
+        buyDate: pair.buy_date,
+        sellDate: pair.sell_date,
+        buyAmount: 0,
+        sellAmount: 0,
+        quantity: 0,
+        cost: 0,
+        pnl: 0,
+        lots: 0,
+        buyIds: [],
+        sellIds: [],
+      }
+      link.buyAmount += pair.buy_price * pair.quantity
+      link.sellAmount += pair.sell_price * pair.quantity
+      link.quantity += pair.quantity
+      link.cost += pair.unit_cost * pair.quantity
+      link.pnl += pair.pnl
+      link.lots += 1
+      link.buyIds.push(pair.buy_id)
+      link.sellIds.push(pair.sell_id)
+      linkGroups.set(key, link)
+    }
+
+    const pairLinks = Array.from(linkGroups.values()).map((link) => {
+      const pct = link.cost > 0 ? (link.pnl / link.cost) * 100 : 0
+      const avgBuy = link.quantity > 0 ? link.buyAmount / link.quantity : 0
+      const avgSell = link.quantity > 0 ? link.sellAmount / link.quantity : 0
+      const lots = link.lots > 1 ? ` ×${link.lots} 批` : ''
+      return {
+        key: `${link.buyIndex}-${link.sellIndex}`,
+        x1: x(link.buyIndex),
+        y1: clampY(yPrice(avgBuy)),
+        x2: x(link.sellIndex),
+        y2: clampY(yPrice(avgSell)),
+        pnl: link.pnl,
+        buyIds: link.buyIds,
+        sellIds: link.sellIds,
+        title: `${link.buyDate} 买入${lots} ${fmtPrice(avgBuy)} → ${link.sellDate} 卖出 ${fmtPrice(
+          avgSell,
+        )}
+${link.quantity} 股 · ${link.pnl >= 0 ? '+' : '−'}¥${Math.abs(link.pnl).toFixed(0)} · ${
+          pct > 0 ? '+' : ''
+        }${pct.toFixed(2)}%`,
+      }
+    })
 
     // ---- 战法信号：B 标在当日最低价下方、S 标在最高价上方，实心圆 + 白字，
     //      和「真实成交点」（细虚线 + 小圆点 + B/S 文本）刻意做出区分，避免看混 ----
@@ -268,6 +422,7 @@ export function CandleChart({
     return {
       chartWidth,
       tradeMarks,
+      pairLinks,
       signalMarks,
       priceH,
       volH,
@@ -284,13 +439,32 @@ export function CandleChart({
       ticks,
       xLabels,
     }
-  }, [bars, width, trades, signals, showSignals])
+  }, [bars, width, trades, pairs, signals, showSignals])
 
   const active = hover != null ? bars[hover] : undefined
   const activeTrades = active ? trades.filter((item) => item.trade_date === active.trade_date) : []
   const activeSignals = active
     ? signals.filter((item) => item.trade_date === active.trade_date)
     : []
+  // 光标停在某个卖出日时，顺手把「这笔卖出整体赚了多少」算出来放进浮层
+  const activePairs = useMemo(() => {
+    if (!active) return []
+    const groups = new Map<number, { pnl: number; cost: number; count: number }>()
+    for (const pair of pairs) {
+      if (pair.sell_date !== active.trade_date) continue
+      const group = groups.get(pair.sell_id) ?? { pnl: 0, cost: 0, count: 0 }
+      group.pnl += pair.pnl
+      group.cost += pair.unit_cost * pair.quantity
+      group.count += 1
+      groups.set(pair.sell_id, group)
+    }
+    return Array.from(groups.entries()).map(([sellId, group]) => ({
+      sellId,
+      count: group.count,
+      pnl: group.pnl,
+      pct: group.cost > 0 ? (group.pnl / group.cost) * 100 : 0,
+    }))
+  }, [active, pairs])
   const latest = bars.length ? bars[bars.length - 1] : undefined
 
   function handleMove(event: React.MouseEvent<HTMLDivElement>) {
@@ -346,7 +520,7 @@ export function CandleChart({
         }
       />
 
-      <div className="flex items-center gap-4 px-5 pt-3 text-[10px] text-subtle">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-5 pt-3 text-[10px] text-subtle">
         <span className="flex items-center gap-1.5">
           <span className="h-[2px] w-3 rounded bg-ma5" /> MA5
         </span>
@@ -395,6 +569,41 @@ export function CandleChart({
             <span className="text-up">B</span>
             <span className="text-down">S</span>
             <span>交易点 {geo.tradeMarks.length}</span>
+          </span>
+        ) : null}
+        {pairs.length > 0 ? (
+          <span
+            className="flex items-center gap-2"
+            title={`FIFO 配对：买入批次 ↔ 卖掉它的那笔卖出。已平仓 ${
+              pairSummary?.closed_count ?? pairs.length
+            } 段${pairSummary?.win_rate != null ? `，胜率 ${(pairSummary.win_rate * 100).toFixed(1)}%` : ''}${
+              pairSummary ? `，已实现 ${pairSummary.realized_pnl >= 0 ? '+' : '−'}¥${Math.abs(
+                pairSummary.realized_pnl,
+              ).toFixed(0)}` : ''
+            }。红虚线=盈利，绿虚线=亏损`}
+          >
+            <span className="flex items-center gap-1">
+              <svg width="16" height="4" aria-hidden="true">
+                <line x1="0" y1="2" x2="16" y2="2" stroke="var(--up)" strokeWidth="1.2" strokeDasharray="4 3" />
+              </svg>
+              盈利
+            </span>
+            <span className="flex items-center gap-1">
+              <svg width="16" height="4" aria-hidden="true">
+                <line x1="0" y1="2" x2="16" y2="2" stroke="var(--down)" strokeWidth="1.2" strokeDasharray="4 3" />
+              </svg>
+              亏损
+            </span>
+            <span>
+              配对 {geo.pairLinks.length} 段
+              {pairSummary?.win_rate != null ? (
+                <span className="text-faint">
+                  {' '}
+                  · 胜率 {(pairSummary.win_rate * 100).toFixed(0)}%（{pairSummary.wins}/
+                  {pairSummary.closed_count}）
+                </span>
+              ) : null}
+            </span>
           </span>
         ) : null}
         <span className="ml-auto">红涨绿跌</span>
@@ -533,35 +742,105 @@ export function CandleChart({
               <path d={geo.ma20} fill="none" stroke="var(--ma20)" strokeWidth={1.2} opacity={0.9} />
             ) : null}
 
+            {/* FIFO 配对连线：买入批次 → 卖掉它的那笔卖出。
+                红虚线 = 盈利、绿虚线 = 亏损；最细的一档，画在标记下面避免盖住 B/S */}
+            {geo.pairLinks.map((link) => {
+              const color =
+                link.pnl > 0 ? 'var(--up)' : link.pnl < 0 ? 'var(--down)' : 'var(--chart-axis)'
+              const focused =
+                focusTradeId != null &&
+                (link.buyIds.includes(focusTradeId) || link.sellIds.includes(focusTradeId))
+              return (
+                <g key={link.key}>
+                  <title>{link.title}</title>
+                  <line
+                    x1={link.x1}
+                    y1={link.y1}
+                    x2={link.x2}
+                    y2={link.y2}
+                    stroke={color}
+                    strokeWidth={focused ? 2 : 1.2}
+                    strokeDasharray="3 2.5"
+                    opacity={focused ? 1 : 0.8}
+                  />
+                </g>
+              )
+            })}
+
             {/* 买卖点：B 买（标在下影线外）/ S 卖（标在上影线外），圆点在成交价上；
-                同一天同方向合并成 B2 / S3，避免标签叠在一起 */}
+                同一天同方向合并成 B2 / S3，避免标签叠在一起。
+                每个圆点可点：定位到右侧对应的那条交易记录 */}
             {geo.tradeMarks.map((mark) => {
               const color = mark.side === 'buy' ? 'var(--up)' : 'var(--down)'
+              const dotYs = mark.dots.map((dot) => dot.y)
+              const markFocused = mark.dots.some((dot) => dot.id === focusTradeId)
               return (
                 <g key={mark.key}>
                   <title>{mark.title}</title>
                   <line
                     x1={mark.x}
                     x2={mark.x}
-                    y1={Math.min(mark.labelY, ...mark.dots)}
-                    y2={Math.max(mark.labelY, ...mark.dots)}
+                    y1={Math.min(mark.labelY, ...dotYs)}
+                    y2={Math.max(mark.labelY, ...dotYs)}
                     stroke={color}
-                    strokeWidth={0.8}
-                    strokeDasharray="2 2"
-                    opacity={0.55}
+                    strokeWidth={markFocused ? 1.6 : 0.9}
+                    opacity={markFocused ? 0.95 : 0.5}
                   />
-                  {mark.dots.map((dotY, dotIndex) => (
-                    <circle key={dotIndex} cx={mark.x} cy={dotY} r={2.4} fill={color} />
-                  ))}
+                  {mark.dots.map((dot) => {
+                    const dotFocused = dot.id === focusTradeId
+                    return (
+                      <g
+                        key={dot.id}
+                        className="cursor-pointer"
+                        onClick={() => onSelectTrade?.(dot.id)}
+                      >
+                        {dotFocused ? (
+                          <circle
+                            cx={mark.x}
+                            cy={dot.y}
+                            r={6}
+                            fill="none"
+                            stroke={color}
+                            strokeWidth={1.5}
+                          />
+                        ) : null}
+                        <circle cx={mark.x} cy={dot.y} r={2.6} fill={color} />
+                        {/* 透明大圆扩大点击热区，2.6px 的圆太难点中 */}
+                        <circle cx={mark.x} cy={dot.y} r={7.5} fill="transparent" />
+                      </g>
+                    )
+                  })}
                   <text
-                    x={mark.x}
+                    x={mark.labelX}
                     y={mark.labelY + 3}
-                    fill={color}
                     fontSize={9.5}
                     fontWeight={700}
-                    textAnchor="middle"
+                    textAnchor={mark.labelAnchor}
+                    className="cursor-pointer"
+                    onClick={() => onSelectTrade?.(mark.dots[0]?.id)}
                   >
-                    {mark.label}
+                    <tspan fill={color}>{mark.label}</tspan>
+                    {mark.pctText && mark.showPct ? (
+                      // 收益率直接挂在卖点标记后面：不另起一行，避免压在蜡烛上
+                      <tspan
+                        dx={4}
+                        dy={0}
+                        fontSize={9}
+                        fontWeight={600}
+                        fill={
+                          mark.pctTone === 'up'
+                            ? 'var(--up)'
+                            : mark.pctTone === 'down'
+                              ? 'var(--down)'
+                              : 'var(--chart-axis)'
+                        }
+                        stroke="var(--panel)"
+                        strokeWidth={2.4}
+                        paintOrder="stroke"
+                      >
+                        {mark.pctText}
+                      </tspan>
+                    ) : null}
                   </text>
                 </g>
               )
@@ -733,6 +1012,31 @@ export function CandleChart({
                 {activeTrades.length > 3 ? (
                   <div className="text-faint">还有 {activeTrades.length - 3} 笔…</div>
                 ) : null}
+              </div>
+            ) : null}
+
+            {activePairs.length > 0 ? (
+              <div className="mt-1.5 space-y-0.5 border-t border-line-2 pt-1.5">
+                {activePairs.map((row) => (
+                  <button
+                    key={row.sellId}
+                    type="button"
+                    onClick={() => onSelectTrade?.(row.sellId)}
+                    className="pointer-events-auto flex w-full items-center justify-between gap-2 text-left hover:opacity-80"
+                    title="定位到这笔卖出记录"
+                  >
+                    <span className="text-faint">
+                      卖出平 {row.count} 批 · {row.pnl >= 0 ? '+' : '−'}¥
+                      {Math.abs(row.pnl).toFixed(0)}
+                    </span>
+                    <span
+                      className={`tnum ${row.pct > 0 ? 'text-up' : row.pct < 0 ? 'text-down' : 'text-ink-2'}`}
+                    >
+                      {row.pct > 0 ? '+' : row.pct < 0 ? '−' : ''}
+                      {Math.abs(row.pct).toFixed(1)}%
+                    </span>
+                  </button>
+                ))}
               </div>
             ) : null}
           </div>

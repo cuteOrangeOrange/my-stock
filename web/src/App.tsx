@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   Bar,
+  PairSummary,
   ScreenshotImportResult,
   SignalPoint,
   SignalStats,
   SnapshotRow,
   TagStats,
   Trade,
+  TradePair,
   TradeStats,
   WatchItem,
 } from './types'
@@ -33,6 +35,11 @@ export default function App() {
   const [trades, setTrades] = useState<Trade[]>([])
   /** 当前 K 线标的的全部交易，用来在图上打买 / 卖点 */
   const [symbolTrades, setSymbolTrades] = useState<Trade[]>([])
+  /** FIFO 配对（买入批次 ↔ 卖出）：K 线连线和卖点收益率 */
+  const [pairs, setPairs] = useState<TradePair[]>([])
+  const [pairSummary, setPairSummary] = useState<PairSummary | null>(null)
+  /** 点 K 线标记后要定位的成交：id + 触发时刻（同一笔连点两次也要重新滚一次） */
+  const [focusTrade, setFocusTrade] = useState<{ id: number; at: number } | null>(null)
   const [tradeVersion, setTradeVersion] = useState(0)
   const [tradeTotal, setTradeTotal] = useState(0)
   const [tradeLimit, setTradeLimit] = useState(50)
@@ -184,16 +191,28 @@ export default function App() {
   useEffect(() => {
     if (!selected) {
       setSymbolTrades([])
+      setPairs([])
+      setPairSummary(null)
       return
     }
     let cancelled = false
-    api
-      .trades(undefined, undefined, 500, selected)
-      .then((list) => {
-        if (!cancelled) setSymbolTrades(list.items.filter((item) => item.symbol === selected))
+    Promise.all([
+      api.trades(undefined, undefined, 500, selected),
+      // 配对失败不该把 K 线一起拖挂：退化成只有 B/S 点
+      api.pairs(selected).catch(() => null),
+    ])
+      .then(([list, paired]) => {
+        if (cancelled) return
+        setSymbolTrades(list.items.filter((item) => item.symbol === selected))
+        setPairs(paired?.pairs ?? [])
+        setPairSummary(paired?.summary ?? null)
       })
       .catch(() => {
-        if (!cancelled) setSymbolTrades([])
+        if (!cancelled) {
+          setSymbolTrades([])
+          setPairs([])
+          setPairSummary(null)
+        }
       })
     return () => {
       cancelled = true
@@ -307,7 +326,22 @@ export default function App() {
   }
 
   async function handleLoadMore() {
-    setTradeLimit((limit) => limit + 50)
+    // 原来只改 tradeLimit，列表并不会真的变长（loadTrades 只在刷新时调用）
+    const next = tradeLimit + 50
+    setTradeLimit(next)
+    try {
+      const list = await api.trades(undefined, undefined, next)
+      setTrades(list.items)
+      setTradeTotal(list.total)
+    } catch {
+      /* 加载更多失败就保持现状，顶部的刷新还能救 */
+    }
+  }
+
+  /** 点 K 线的 B/S 标记：把右侧「交易记录」滚到那一笔并高亮 */
+  function handleSelectTrade(id: number | undefined) {
+    if (id == null) return
+    setFocusTrade({ id, at: Date.now() })
   }
 
   return (
@@ -354,6 +388,10 @@ export default function App() {
               name={selectedName}
               bars={bars}
               trades={symbolTrades}
+              pairs={pairs}
+              pairSummary={pairSummary}
+              onSelectTrade={handleSelectTrade}
+              focusTradeId={focusTrade?.id ?? null}
               signals={signals}
               signalStats={signalStats}
               loading={chartLoading}
@@ -388,6 +426,7 @@ export default function App() {
               hasMore={trades.length < tradeTotal}
               onDelete={handleDelete}
               onLoadMore={() => void handleLoadMore()}
+              focus={focusTrade}
             />
           </aside>
         </div>

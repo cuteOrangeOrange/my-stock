@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Trade } from '../types'
 import { fmtPrice, fmtSigned, signedAmount, todayISO } from '../lib/format'
 import { Card, CardHeader } from './ui'
@@ -10,6 +10,8 @@ interface Props {
   hasMore: boolean
   onDelete: (id: number) => Promise<void>
   onLoadMore: () => void
+  /** 从 K 线点 B/S 标记过来要定位的成交：id + 触发时刻（同一笔再点一次也要重新定位） */
+  focus?: { id: number; at: number } | null
 }
 
 interface DayGroup {
@@ -46,8 +48,36 @@ function weekdayLabel(date: string): string {
   return `周${'日一二三四五六'[parsed.getDay()]}`
 }
 
-export function TradeLog({ trades, total, loading, hasMore, onDelete, onLoadMore }: Props) {
+export function TradeLog({
+  trades,
+  total,
+  loading,
+  hasMore,
+  onDelete,
+  onLoadMore,
+  focus = null,
+}: Props) {
   const today = todayISO()
+  const itemRefs = useRef(new Map<number, HTMLLIElement>())
+  const [focusedId, setFocusedId] = useState<number | null>(null)
+  // 目标那笔在更早的分页里时自动多翻几页；按 focus.at 计数，避免翻不到时死循环
+  const attempts = useRef<{ at: number; n: number }>({ at: 0, n: 0 })
+
+  useEffect(() => {
+    if (!focus) return
+    const element = itemRefs.current.get(focus.id)
+    if (element) {
+      element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      setFocusedId(focus.id)
+      const timer = window.setTimeout(() => setFocusedId(null), 2800)
+      return () => window.clearTimeout(timer)
+    }
+    if (!hasMore || loading) return
+    if (attempts.current.at !== focus.at) attempts.current = { at: focus.at, n: 0 }
+    if (attempts.current.n >= 10) return
+    attempts.current.n += 1
+    onLoadMore()
+  }, [focus, trades, hasMore, loading, onLoadMore])
   const groups = useMemo(() => groupByDate(trades), [trades])
   // 带符号加总：买入 +，卖出 -，得到净买入额
   const netAmount = trades.reduce((sum, trade) => sum + signedAmount(trade.amount, trade.side), 0)
@@ -61,7 +91,11 @@ export function TradeLog({ trades, total, loading, hasMore, onDelete, onLoadMore
             ? '加载中…'
             : `${groups.length} 个交易日 · 已显示 ${trades.length}/${total} 笔 · 净额 ${fmtSigned(netAmount)}`
         }
-        right={<span className="text-[10px] text-faint">按日期倒序</span>}
+        right={
+          <span className="text-[10px] text-faint">
+            {focusedId != null ? '已定位到图上点的那笔' : '按日期倒序'}
+          </span>
+        }
       />
 
       {trades.length === 0 ? (
@@ -100,7 +134,18 @@ export function TradeLog({ trades, total, loading, hasMore, onDelete, onLoadMore
                   {group.items.map((trade) => {
                     const isBuy = trade.side === 'buy'
                     return (
-                      <li key={trade.id} className="group px-5 py-3">
+                      <li
+                        key={trade.id}
+                        ref={(element) => {
+                          if (element) itemRefs.current.set(trade.id, element)
+                          else itemRefs.current.delete(trade.id)
+                        }}
+                        className={`group px-5 py-3 transition-colors duration-500 ${
+                          focusedId === trade.id
+                            ? 'bg-up-soft/60 ring-1 ring-inset ring-rose-500/35'
+                            : ''
+                        }`}
+                      >
                         <div className="flex items-center gap-2">
                           <span
                             className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${

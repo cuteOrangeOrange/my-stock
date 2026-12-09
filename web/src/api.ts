@@ -11,6 +11,7 @@ import type {
   TagStats,
   TradeCreate,
   TradeList,
+  TradePairs,
   TradeStats,
   Trade,
   WatchItem,
@@ -224,6 +225,10 @@ export const api = {
     request<Trade>('/api/trades', { method: 'POST', body: JSON.stringify(payload) }),
 
   deleteTrade: (id: number) => request<void>(`/api/trades/${id}`, { method: 'DELETE' }),
+
+  /** FIFO 配对（K 线连线与点选定位） */
+  pairs: (symbol: string) =>
+    request<TradePairs>(`/api/trades/pairs?symbol=${encodeURIComponent(symbol)}`),
 
   tagStats: (start?: string, end?: string) => {
     const query = new URLSearchParams()

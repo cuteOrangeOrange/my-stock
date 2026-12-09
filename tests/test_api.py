@@ -1110,6 +1110,43 @@ def test_tag_stats_endpoint_and_untagged_group(client, settings):
     assert untagged["total_pnl"] == pytest.approx(-100.0)
 
 
+def test_pairs_endpoint_links_buy_lots_to_sell(client):
+    """K 线连线用：一笔卖出平掉两个买入批次 → 两段，各带两端价格与收益率。"""
+    from app.db import connect
+
+    conn = connect(client.app.state.settings.db_path)
+    _insert_trade(conn, symbol="600519", side="buy", day="2026-01-05", price=10, quantity=100, fee=0)
+    _insert_trade(conn, symbol="600519", side="buy", day="2026-01-06", price=12, quantity=100, fee=0)
+    _insert_trade(conn, symbol="601985", side="buy", day="2026-01-06", price=9, quantity=100, fee=0)
+    _insert_trade(conn, symbol="600519", side="sell", day="2026-01-07", price=13, quantity=150, fee=0)
+    conn.close()
+
+    body = client.get("/api/trades/pairs?symbol=600519").json()
+    assert body["symbol"] == "600519"
+    assert len(body["pairs"]) == 2
+    first, second = body["pairs"]
+    # FIFO：先买的批次先被平掉，100 股全部成交
+    assert (first["buy_price"], first["quantity"]) == (10, 100)
+    assert first["sell_price"] == 13
+    assert first["pnl_pct"] == pytest.approx(30.0)
+    # 第二批次只被卖了 50 股，剩下 50 股算持仓
+    assert (second["buy_price"], second["quantity"]) == (12, 50)
+    assert second["pnl_pct"] == pytest.approx(round((13 / 12 - 1) * 100, 2))
+    assert body["summary"]["wins"] == 2
+    assert body["summary"]["realized_pnl"] == pytest.approx(350.0)
+    assert [lot["quantity"] for lot in body["open_lots"]] == [50]
+    # 别的标的不会串进来
+    assert all(pair["sell_id"] != 0 for pair in body["pairs"])
+
+
+def test_pairs_endpoint_requires_valid_symbol(client):
+    assert client.get("/api/trades/pairs?symbol=abc").status_code == 422
+    empty = client.get("/api/trades/pairs?symbol=000001").json()
+    assert empty["pairs"] == []
+    assert empty["summary"]["closed_count"] == 0
+    assert empty["summary"]["win_rate"] is None
+
+
 def test_import_trades_writes_rows_and_watchlist(client):
     payload = {
         "symbol": "601985",
