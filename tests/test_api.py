@@ -730,6 +730,104 @@ def test_analyze_calls_model_then_hits_cache(long_client, monkeypatch):
     assert len(calls) == 2
 
 
+DIAGNOSIS_JSON_WITH_POSITION = json.dumps({
+    "trend": {"label": "上升趋势", "strength": "中", "reasons": ["收盘站上 MA20"]},
+    "levels": {"support": [{"price": 100.0, "label": "20 日低点", "reason": "区间下沿"}],
+               "resistance": [{"price": 110.0, "label": "20 日高点", "reason": "区间上沿"}]},
+    "volume_price": {"verdict": "量价齐升", "comment": "放量上行"},
+    "position_view": {
+        "verdict": "逻辑仍成立",
+        "cost_comment": "现价高于成本 6%，位于 20 日区间 82% 分位",
+        "stop_note": "止损 95.00 在 MA20 之下，留了缓冲",
+        "advice": ["若收盘跌破 95.00（我的止损）则原逻辑失效"],
+    },
+    "risk": ["涨幅已大"],
+    "watch": ["能否站稳 MA20"],
+    "one_line": "多头排列，持仓可继续持有观察",
+}, ensure_ascii=False)
+
+
+def test_analyze_passes_my_position_into_prompt(long_client, monkeypatch):
+    """诊断必须把这只票的持仓、止损、当时写的逻辑一并喂给模型。"""
+    calls: list[str] = []
+
+    def fake_llm(messages, settings):
+        calls.append(messages[-1]["content"])
+        return DIAGNOSIS_JSON_WITH_POSITION
+
+    monkeypatch.setattr(diagnose, "call_llm_with_provider",
+                        lambda messages, settings: (fake_llm(messages, settings), _provider()))
+
+    _post_trade(
+        long_client, trade_date="2024-03-02", price=100.0, quantity=100, fee=0.0,
+        stop_loss=95.0, target_price=115.0,
+        reason="缺口回补后追入", plan="跌破 95 走", tags=["突破买入"], emotion="犹豫",
+    )
+
+    body = long_client.get("/api/analyze/600519", params={"refresh": "true"}).json()
+
+    prompt = calls[0]
+    assert "【我的持仓与买卖记录】" in prompt
+    assert "100 股" in prompt and "成本 100.000" in prompt
+    assert "止损价：95.00" in prompt and "目标价：115.00" in prompt
+    assert "缺口回补后追入" in prompt and "跌破 95 走" in prompt
+
+    position = body["position"]
+    assert position["has_position"] is True
+    assert position["quantity"] == 100
+    assert position["avg_cost"] == pytest.approx(100.0)
+    assert position["stop_loss"] == pytest.approx(95.0)
+    assert position["target_price"] == pytest.approx(115.0)
+    assert position["reason"] == "缺口回补后追入"
+
+    # 模型返回的 position_view 要原样透给前端
+    assert body["result"]["position_view"]["verdict"] == "逻辑仍成立"
+    assert body["result"]["position_view"]["advice"]
+
+
+def test_analyze_cache_keyed_on_position(long_client, monkeypatch):
+    """持仓指纹变了（新记一笔成交）就不能再用旧结论。"""
+    calls: list[str] = []
+
+    def fake_llm(messages, settings):
+        calls.append(messages[-1]["content"])
+        return DIAGNOSIS_JSON
+
+    monkeypatch.setattr(diagnose, "call_llm_with_provider",
+                        lambda messages, settings: (fake_llm(messages, settings), _provider()))
+
+    first = long_client.get("/api/analyze/600519").json()
+    assert first["cached"] is False
+    assert long_client.get("/api/analyze/600519").json()["cached"] is True
+
+    _post_trade(long_client, trade_date="2024-03-05", price=101.0, quantity=200, fee=0.0)
+
+    again = long_client.get("/api/analyze/600519").json()
+    assert again["cached"] is False, "当天新增成交后必须重算"
+    assert again["position"]["quantity"] == 200
+    assert len(calls) == 2
+
+
+def test_analyze_without_trades_says_no_position(long_client, monkeypatch):
+    """账本里没有这只票的成交：prompt 明说空仓，position_view 不硬编。"""
+    calls: list[str] = []
+
+    def fake_llm(messages, settings):
+        calls.append(messages[-1]["content"])
+        return DIAGNOSIS_JSON
+
+    monkeypatch.setattr(diagnose, "call_llm_with_provider",
+                        lambda messages, settings: (fake_llm(messages, settings), _provider()))
+
+    body = long_client.get("/api/analyze/600519").json()
+    assert "没有任何成交" in calls[0]
+    assert body["position"]["has_trades"] is False
+    assert body["position"]["has_position"] is False
+    assert body["result"]["position_view"] == {
+        "verdict": "", "cost_comment": "", "stop_note": "", "advice": [],
+    }
+
+
 def test_analyze_degrades_when_llm_fails(long_client, monkeypatch):
     monkeypatch.setattr(
         diagnose, "call_llm_with_provider",

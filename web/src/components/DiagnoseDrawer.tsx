@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { DiagnoseResponse } from '../types'
 import { api } from '../api'
-import { fmtPct, fmtPrice } from '../lib/format'
+import { fmtPct, fmtPrice, trendColor } from '../lib/format'
 
 interface Props {
   /** 传 null 表示关闭 */
@@ -45,6 +45,20 @@ function LevelRow({ price, label, reason, tone }: {
       <span className={`tnum shrink-0 text-[12.5px] font-medium ${color}`}>{fmtPrice(price)}</span>
     </div>
   )
+}
+
+/** 判定 → 配色：仍成立按涨色、失效按跌色、部分失效用警告色 */
+const VERDICT_TONE: Record<string, string> = {
+  逻辑仍成立: 'border-up/40 bg-up-soft text-up',
+  逻辑部分失效: 'border-warn/40 bg-warn/10 text-warn',
+  逻辑已失效: 'border-down/40 bg-down-soft text-down',
+  无持仓: 'border-line-3 bg-soft-2 text-ink-2',
+}
+
+function money(value: number | null | undefined): string {
+  if (value == null) return '—'
+  const sign = value > 0 ? '+' : value < 0 ? '−' : ''
+  return `${sign}${Math.abs(value).toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
 }
 
 /** 右侧抽屉：展示 /api/analyze/{symbol} 的结构化诊断。 */
@@ -101,6 +115,9 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
 
   const result = data?.result
   const metrics = data?.metrics
+  const position = data?.position
+  const view = result?.position_view
+  const hasView = Boolean(view && (view.verdict || view.cost_comment || view.stop_note || view.advice?.length))
   const trendClass = TREND_TONE[result?.trend.label ?? ''] ?? 'border-line-3 bg-soft-2 text-ink-2'
 
   return (
@@ -127,8 +144,9 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
             </div>
             <div className="mt-1 text-[10.5px] text-faint">
               {data
-                ? `基于 ${data.bars} 根日线 · 截至 ${data.trade_date}`
-                : '读取日线与均线数据…'}
+                ? `基于 ${data.bars} 根日线 · 截至 ${data.trade_date}` +
+                  (position?.has_trades ? ` · 已带入 ${position.trade_count} 笔成交` : ' · 账本无此标的成交')
+                : '读取日线、持仓与买卖记录…'}
             </div>
           </div>
           <button
@@ -184,9 +202,132 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
                 </div>
               ) : null}
 
-              {/* ① 趋势判断 */}
+              {/* ⓪ 我的持仓：先把「我这一笔」的位置摆清楚，再看结构 */}
+              {position?.has_trades ? (
+                <section>
+                  <Section index="①" title="我的持仓" hint="来自交易账本，与下面结论同源" />
+                  <div className="rounded-xl border border-line bg-soft px-3 py-2.5">
+                    {position.has_position ? (
+                      <>
+                        <div className="flex items-baseline justify-between gap-2">
+                          <div className="text-[11.5px] text-ink-2">
+                            {position.quantity} 股 · 成本{' '}
+                            <span className="tnum text-ink">{fmtPrice(position.avg_cost)}</span>
+                          </div>
+                          <div
+                            className={`tnum text-[12.5px] font-medium ${trendColor(
+                              position.unrealized_pnl ?? 0,
+                            )}`}
+                          >
+                            {money(position.unrealized_pnl)}
+                            <span className="ml-1 text-[10.5px]">
+                              {fmtPct(position.unrealized_pct)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-muted">
+                          {position.stop_loss ? (
+                            <span>
+                              止损 <span className="tnum text-ink-2">{fmtPrice(position.stop_loss)}</span>
+                              <span className="text-faint">
+                                （距现价 {fmtPct(position.stop_from_close_pct)}）
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-faint">未设止损</span>
+                          )}
+                          {position.target_price ? (
+                            <span>
+                              目标 <span className="tnum text-ink-2">{fmtPrice(position.target_price)}</span>
+                              <span className="text-faint">
+                                （距现价 {fmtPct(position.target_from_close_pct)}）
+                              </span>
+                            </span>
+                          ) : null}
+                          {position.hold_days != null ? (
+                            <span className="text-faint">持有 {position.hold_days} 天</span>
+                          ) : null}
+                          <span className="text-faint">
+                            已平仓 {position.closed_count} 次 · 胜率{' '}
+                            {position.win_rate == null
+                              ? '—'
+                              : `${Math.round(position.win_rate * 100)}%`}
+                          </span>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="text-[11.5px] text-ink-2">
+                        当前空仓
+                        <span className="ml-1.5 text-[10.5px] text-faint">
+                          该标的共 {position.trade_count} 笔成交，已平仓 {position.closed_count} 次，
+                          累计 {money(position.realized_pnl)}
+                        </span>
+                      </div>
+                    )}
+                    {position.reason ? (
+                      <div className="mt-1.5 border-t border-line pt-1.5 text-[10.5px] leading-relaxed text-subtle">
+                        当时逻辑：{position.reason}
+                        {position.reason_date ? (
+                          <span className="ml-1 text-faint">（{position.reason_date}）</span>
+                        ) : null}
+                        {position.plan ? (
+                          <span className="ml-1 text-faint">· 计划：{position.plan}</span>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </section>
+              ) : null}
+
+              {/* ② 结合持仓的判断 */}
+              {hasView ? (
+                <section>
+                  <Section index="②" title="结合我的持仓" hint="原逻辑是否还成立" />
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`rounded-md border px-2 py-[3px] text-[12px] font-medium ${
+                          VERDICT_TONE[view?.verdict ?? ''] ?? VERDICT_TONE['无持仓']
+                        }`}
+                      >
+                        {view?.verdict || '未判定'}
+                      </span>
+                      {position?.has_position && position.avg_cost ? (
+                        <span className="tnum text-[10.5px] text-faint">
+                          成本 {fmtPrice(position.avg_cost)} · 现价 {fmtPrice(metrics?.close)}
+                        </span>
+                      ) : null}
+                    </div>
+                    {view?.cost_comment ? (
+                      <p className="rounded-lg border border-line bg-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-muted">
+                        {view.cost_comment}
+                      </p>
+                    ) : null}
+                    {view?.stop_note ? (
+                      <p className="rounded-lg border border-line bg-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-muted">
+                        {view.stop_note}
+                      </p>
+                    ) : null}
+                    {view?.advice?.length ? (
+                      <ul className="space-y-1">
+                        {view.advice.map((item) => (
+                          <li
+                            key={item}
+                            className="flex gap-1.5 text-[11.5px] leading-relaxed text-ink-2"
+                          >
+                            <span className="mt-[2px] shrink-0 text-[10px] text-faint">→</span>
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                </section>
+              ) : null}
+
+              {/* ③ 趋势判断 */}
               <section>
-                <Section index="①" title="趋势判断" hint="基于均线排列与区间位置" />
+                <Section index="③" title="趋势判断" hint="基于均线排列与区间位置" />
                 <div className="flex flex-wrap items-center gap-2">
                   <span className={`rounded-md border px-2 py-[3px] text-[12px] font-medium ${trendClass}`}>
                     {result.trend.label || '未判定'}
@@ -215,7 +356,7 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
 
               {/* ② 关键支撑与压力 */}
               <section>
-                <Section index="②" title="关键支撑与压力" hint="价格来自均线与区间高低点" />
+                <Section index="④" title="关键支撑与压力" hint="价格来自均线与区间高低点" />
                 <div className="grid grid-cols-2 gap-3">
                   <div className="rounded-xl border border-line bg-soft px-2.5 py-2">
                     <div className="mb-1 flex items-center justify-between text-[10.5px] text-down">
@@ -260,7 +401,7 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
 
               {/* ③ 量价配合 */}
               <section>
-                <Section index="③" title="量价配合" hint="量比 = 当日量 / 前 5 日均量" />
+                <Section index="⑤" title="量价配合" hint="量比 = 当日量 / 前 5 日均量" />
                 <div className="rounded-xl border border-line bg-soft px-3 py-2.5">
                   <div className="flex items-center gap-2">
                     <span className="rounded border border-line-2 px-1.5 py-[1px] text-[11px] text-ink-2">

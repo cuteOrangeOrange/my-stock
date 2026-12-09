@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS stock_diagnosis (
     model      TEXT    NOT NULL,
     structured TEXT    NOT NULL,                   -- 模型输出的 JSON
     bars       INTEGER NOT NULL DEFAULT 0,         -- 参与诊断的日线根数
+    context_hash TEXT,                            -- 喂给模型的持仓/成交上下文指纹
     degraded   INTEGER NOT NULL DEFAULT 0,         -- 1 = 规则降级结论
     created_at TEXT    NOT NULL,
     PRIMARY KEY (symbol, trade_date, model)
@@ -117,16 +118,27 @@ TRADE_LOG_MIGRATIONS = (
 )
 
 
+DIAGNOSIS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("context_hash", "ALTER TABLE stock_diagnosis ADD COLUMN context_hash TEXT"),
+)
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
-    """给已存在的 trade_log 补新列（幂等）。
+    """给已存在的表补新列（幂等）。
 
     SQLite 的 `ADD COLUMN` 很快、不重写数据，直接按 PRAGMA 的列名判断就行；
     老库里的历史成交这两列保持 NULL —— 「当时没定止损」和「止损为 0」是两件事。
+    `stock_diagnosis.context_hash` 是后加的：老缓存这一列为 NULL，读到时按「指纹
+    不一致」处理，等于自动重算一次——那时的结论本来也没结合持仓。
     """
-    columns = {row["name"] for row in conn.execute("PRAGMA table_info(trade_log)")}
-    for column, ddl in TRADE_LOG_MIGRATIONS:
-        if column not in columns:
-            conn.execute(ddl)
+    for table, migrations in (
+        ("trade_log", TRADE_LOG_MIGRATIONS),
+        ("stock_diagnosis", DIAGNOSIS_MIGRATIONS),
+    ):
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for column, ddl in migrations:
+            if column not in columns:
+                conn.execute(ddl)
 
 
 def init_db(db_path: Path) -> None:

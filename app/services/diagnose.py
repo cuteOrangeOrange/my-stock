@@ -3,9 +3,12 @@
 与收盘复盘的分工
 ----------------
 - 复盘看"今天整体发生了什么"；诊断只盯**一只**标的的量价结构。
-- 因此上下文是纯量价（K 线 + MA + 量能 + 区间位置），不掺基本面与消息面：
-  模型拿不到的消息它就会编，索性不给。
-- 结论里禁止买卖建议，只给"趋势判断 / 关键位 / 量价配合"三件事。
+- 上下文 = 量价（K 线 + MA + 量能 + 区间位置）+ **我自己的账本**：这只票在
+  `trade_log` 里的成交、FIFO 出来的持仓均价、最近一次填的止损/目标/逻辑与情绪。
+  加账本是为了让结论能落到"我这一笔怎么办"，但**不给**基本面与消息面：模型拿不到
+  的消息它就会编，索性不给。
+- 结论仍然是"趋势 / 关键位 / 量价配合"三件事，外加一段绑定当前持仓的
+  `position_view`（原逻辑是否还成立、止损位与结构的关系、条件式动作）。
 
 缓存口径
 --------
@@ -14,14 +17,19 @@
 - `refresh=True` 强制重算；
 - 降级结果用 `fallback(rule-based)` 作为 model 键，等配好 LLM_API_KEY 后
   键不同会自动重算，不会把降级结论永久当缓存。
+- 结论现在依赖持仓，所以缓存还要比 `context_hash`（成交笔数 + 最新成交时间 +
+  持仓股数 + 成本的四舍五入值）。当天新记了一笔成交，指纹变了就重算，不会拿
+  昨天的「空仓结构判断」回答今天的「已建仓怎么办」。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -89,6 +97,16 @@ class VolumePriceBlock(BaseModel):
     comment: str = ""
 
 
+class PositionView(BaseModel):
+    """绑定当前持仓的那一段结论。没有账本数据时全部留空，前端自动隐藏。"""
+
+    model_config = ConfigDict(extra="ignore")
+    verdict: str = ""            # 逻辑仍成立 / 逻辑部分失效 / 逻辑已失效 / 无持仓
+    cost_comment: str = ""       # 成本与浮盈亏的位置
+    stop_note: str = ""          # 止损/目标价与结构支撑压力的关系
+    advice: list[str] = Field(default_factory=list)
+
+
 class DiagnosisPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
     symbol: str = ""
@@ -97,22 +115,31 @@ class DiagnosisPayload(BaseModel):
     trend: TrendBlock = Field(default_factory=TrendBlock)
     levels: LevelsBlock = Field(default_factory=LevelsBlock)
     volume_price: VolumePriceBlock = Field(default_factory=VolumePriceBlock)
+    position_view: PositionView = Field(default_factory=PositionView)
     risk: list[str] = Field(default_factory=list)
     watch: list[str] = Field(default_factory=list)
     one_line: str = ""
     disclaimer: str = ""
 
 
-SYSTEM_PROMPT = """你是一名严谨的 A 股技术面分析师，为会自己看盘的散户解读单只个股的**量价结构**。
-你只做三件事：判断趋势、指出关键支撑与压力、评价量价配合。不预测点位，不推荐买卖。
+SYSTEM_PROMPT = """你是一名严谨的 A 股技术面分析师，为会自己看盘的散户解读单只个股的**量价结构**，
+并结合他本人的持仓与买卖记录给出针对性判断。
+你只做三件事：判断趋势、指出关键支撑与压力、评价量价配合；如果给了持仓，再补一段「这笔仓位怎么办」。
 
 硬性要求：
-1. 只使用给定数据（收盘、均线、成交量、区间高低点）。**不要**编造消息面、基本面、板块、主力资金或任何数据里没有的数字；
+1. 只使用给定数据（收盘、均线、成交量、区间高低点，以及【我的持仓与买卖记录】）。**不要**编造消息面、基本面、板块、主力资金或任何数据里没有的数字；
 2. 关键位必须来自数据中的真实价格（MA5/20/60/120/250、20/60/120/250 日区间高低点，整数关口需说明依据），最多支撑 3 个、压力 3 个，长短周期各取其一更能说明结构；
 3. 数据不足或指标互相矛盾时，直说"趋势不明"或"数据不足以判断"，不要硬下结论；
-4. 不给"买入/卖出/加仓/减仓"这类操作指令，只描述结构特征与需要观察的信号；
+4. 不给不带条件的"买入/卖出/加仓/减仓"指令；需要动作时只能写成**条件式**（"若收盘跌破 X 且量能放大，则原逻辑失效"），并给出触发价与依据；
 5. 语气克制、具体，禁止"注意风险""密切关注"这类空话；
 6. 只输出一个 JSON 对象，不要 Markdown 代码块、不要解释、不要 JSON 以外的任何字符。
+
+如果给了【我的持仓与买卖记录】，`position_view` 这一段最重要，按顺序回答：
+- `verdict` 只能是「逻辑仍成立 | 逻辑部分失效 | 逻辑已失效 | 无持仓」之一。先拿「我当时的买入逻辑/计划」对照现在的量价结构，再下这个判断，不要只看浮盈亏；
+- `cost_comment`：现价相对我的成本在什么位置（浮盈/浮亏多少、处在区间什么分位），以及这个位置在结构上意味着什么；
+- `stop_note`：把数据里给的止损价、目标价与上面的支撑压力逐一对照——是否已经被跌破、是否贴在支撑上（一点缓冲都没有）、离成本多远。没填止损就直说"当时没设止损"；
+- `advice`：1~3 条条件式动作，每条都要带触发价和依据（例如"若日线收盘跌破止损 11.90 且量比 > 1.5，原突破逻辑失效"）。没有持仓就把 advice 写成后续观察条件，不给建仓建议。
+没有给持仓数据时，`position_view` 全部留空字符串/空数组。
 
 JSON 结构：
 {
@@ -122,6 +149,12 @@ JSON 结构：
     "resistance": [{"price": 53.38, "label": "20 日高点", "reason": "8 月以来的区间上沿"}]
   },
   "volume_price": {"verdict": "量价齐升 | 放量滞涨 | 缩量回调 | 放量下跌 | 缩量整理 | 量价背离", "comment": "结合量比与价格位置说明"},
+  "position_view": {
+    "verdict": "逻辑仍成立 | 逻辑部分失效 | 逻辑已失效 | 无持仓",
+    "cost_comment": "现价 12.30 低于我的成本 12.66 约 2.8%，位于 20 日区间 38% 分位",
+    "stop_note": "我设的止损 11.90 在 MA60 12.05 下方，留了 1.3% 缓冲；目标 13.80 正好压在 60 日高点",
+    "advice": ["若收盘跌破 11.90（我设的止损）且量比 > 1.5，原逻辑失效"]
+  },
   "risk": ["结构上的风险点，最多 3 条"],
   "watch": ["后续需要盯的信号，最多 3 条"],
   "one_line": "一句话结论，不超过 40 字"
@@ -312,6 +345,290 @@ def render_metrics_text(metrics: dict[str, Any], name: str | None) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 我的账本：这只票的成交、FIFO 持仓均价、最近填的止损/逻辑
+# --------------------------------------------------------------------------- #
+
+#: 打进 prompt 的最近成交条数（再多会把量价数据淹没，模型反而抓不住重点）
+POSITION_TRADE_LIMIT = 8
+#: 单个文本字段喂给模型的长度上限，避免一条长备注挤占整个上下文
+TEXT_LIMIT = 80
+
+VERDICT_UNAVAILABLE = ""          # 没账本数据时留空，前端按空隐藏
+VERDICT_FLAT = "无持仓"
+
+
+def _money(value: float | None) -> str:
+    if value is None:
+        return "—"
+    sign = "+" if value > 0 else ("-" if value < 0 else "")
+    return f"{sign}{abs(value):,.2f}"
+
+
+def _pct_text(value: float | None) -> str:
+    return "—" if value is None else f"{value:+.2f}%"
+
+
+def _clip(text: str | None) -> str | None:
+    """把用户写的备注压成一行：换行会破坏 prompt 里的条目结构。"""
+    if not text:
+        return None
+    flat = " ".join(str(text).split())
+    return flat[:TEXT_LIMIT] + ("…" if len(flat) > TEXT_LIMIT else "")
+
+
+def _days_between(start: str | None, end: str | None) -> int | None:
+    if not start or not end:
+        return None
+    try:
+        return (date.fromisoformat(end) - date.fromisoformat(start)).days
+    except (TypeError, ValueError):
+        return None
+
+
+def _trade_brief(trade: dict[str, Any], pnl: float | None = None) -> dict[str, Any]:
+    return {
+        "id": trade["id"],
+        "side": trade["side"],
+        "trade_date": trade["trade_date"],
+        "trade_time": trade.get("trade_time"),
+        "price": float(trade["price"]),
+        "quantity": int(trade["quantity"]),
+        "fee": float(trade.get("fee") or 0),
+        "tags": [str(tag) for tag in (trade.get("tags") or [])],
+        "emotion": trade.get("emotion"),
+        "reason": _clip(trade.get("reason")),
+        "plan": _clip(trade.get("plan")),
+        "stop_loss": trade.get("stop_loss"),
+        "target_price": trade.get("target_price"),
+        "pnl": pnl,
+    }
+
+
+def build_position(
+    conn: sqlite3.Connection,
+    symbol: str,
+    *,
+    close: float | None,
+    trade_date: str,
+) -> dict[str, Any]:
+    """把这只票在账本里的状态整理成结构化上下文（同时给模型和前端复用）。
+
+    一次 FIFO 拿到三样东西：未平仓批次（股数 / 成本 / 建仓日）、已平仓切段
+    （已实现盈亏 / 胜率）、以及各批次随身带的标签与情绪。这里只做挑选与
+    可读化，统计口径仍归 `analytics.fifo_segments()`，不另算一套。
+    """
+    from app.services.analytics import fifo_segments
+    from app.services.trades import trades_for_symbol
+
+    trades = trades_for_symbol(conn, symbol)
+    position: dict[str, Any] = {
+        "has_trades": bool(trades),
+        "has_position": False,
+        "trade_count": len(trades),
+        "quantity": 0,
+        "avg_cost": None,
+        "cost_basis": None,
+        "close": close,
+        "unrealized_pnl": None,
+        "unrealized_pct": None,
+        "hold_days": None,
+        "first_buy_date": None,
+        "realized_pnl": 0.0,
+        "closed_count": 0,
+        "wins": 0,
+        "losses": 0,
+        "win_rate": None,
+        "stop_loss": None,
+        "stop_loss_date": None,
+        "stop_from_close_pct": None,
+        "stop_from_cost_pct": None,
+        "target_price": None,
+        "target_date": None,
+        "target_from_close_pct": None,
+        "reason": None,
+        "reason_date": None,
+        "plan": None,
+        "emotion": None,
+        "tags": [],
+        "last_buy": None,
+        "last_sell": None,
+        "recent": [],
+        "context_hash": "",
+    }
+
+    if not trades:
+        position["context_hash"] = "no-trades"
+        return position
+
+    closed, open_lots = fifo_segments(trades)
+
+    # --- 持仓（FIFO 未平仓批次） ---
+    quantity = sum(int(lot["quantity"]) for lot in open_lots)
+    cost_basis = sum(int(lot["quantity"]) * float(lot["unit_cost"]) for lot in open_lots)
+    if quantity > 0:
+        position["has_position"] = True
+        position["quantity"] = quantity
+        position["cost_basis"] = round(cost_basis, 2)
+        position["avg_cost"] = round(cost_basis / quantity, 4)
+        first_buy = min(lot["buy_date"] for lot in open_lots)
+        position["first_buy_date"] = first_buy
+        position["hold_days"] = _days_between(first_buy, trade_date)
+        if close:
+            position["unrealized_pnl"] = round(quantity * close - cost_basis, 2)
+            position["unrealized_pct"] = round((close / position["avg_cost"] - 1) * 100, 2)
+
+    # --- 已实现（按卖出笔数算胜率，和 stats 面板一个口径） ---
+    by_sell: dict[int, float] = {}
+    for item in closed:
+        by_sell[item["sell_id"]] = by_sell.get(item["sell_id"], 0.0) + float(item["pnl"])
+    position["realized_pnl"] = round(sum(by_sell.values()), 2)
+    position["closed_count"] = len(by_sell)
+    position["wins"] = sum(1 for value in by_sell.values() if value > 0)
+    position["losses"] = sum(1 for value in by_sell.values() if value < 0)
+    if position["closed_count"]:
+        position["win_rate"] = round(position["wins"] / position["closed_count"], 4)
+
+    # --- 最近一次填写的止损 / 目标 / 逻辑 / 情绪 ---
+    for trade in reversed(trades):
+        if position["stop_loss"] is None and trade.get("stop_loss"):
+            position["stop_loss"] = float(trade["stop_loss"])
+            position["stop_loss_date"] = trade["trade_date"]
+        if position["target_price"] is None and trade.get("target_price"):
+            position["target_price"] = float(trade["target_price"])
+            position["target_date"] = trade["trade_date"]
+        if position["reason"] is None and _clip(trade.get("reason")):
+            position["reason"] = _clip(trade.get("reason"))
+            position["reason_date"] = trade["trade_date"]
+        if position["plan"] is None and _clip(trade.get("plan")):
+            position["plan"] = _clip(trade.get("plan"))
+        if position["emotion"] is None and trade.get("emotion"):
+            position["emotion"] = trade["emotion"]
+        if position["tags"] == [] and trade.get("tags"):
+            position["tags"] = [str(tag) for tag in trade["tags"]]
+
+    if close:
+        if position["stop_loss"]:
+            position["stop_from_close_pct"] = round((position["stop_loss"] / close - 1) * 100, 2)
+        if position["target_price"]:
+            position["target_from_close_pct"] = round((position["target_price"] / close - 1) * 100, 2)
+    if position["stop_loss"] and position["avg_cost"]:
+        position["stop_from_cost_pct"] = round(position["stop_loss"] / position["avg_cost"] * 100 - 100, 2)
+
+    buys = [trade for trade in trades if trade["side"] == "buy"]
+    sells = [trade for trade in trades if trade["side"] == "sell"]
+    if buys:
+        position["last_buy"] = _trade_brief(buys[-1])
+    if sells:
+        position["last_sell"] = _trade_brief(sells[-1], by_sell.get(sells[-1]["id"]))
+
+    for trade in reversed(trades[-POSITION_TRADE_LIMIT:]):
+        position["recent"].append(_trade_brief(trade, by_sell.get(trade["id"])))
+
+    # 指纹：成交笔数 + 最新修改时间 + 持仓股数 + 成本，任何一项变了缓存就失效
+    fingerprint = "|".join(
+        [
+            symbol,
+            str(len(trades)),
+            str(trades[-1].get("updated_at") or ""),
+            str(quantity),
+            f"{round(cost_basis, 2):.2f}",
+        ]
+    )
+    position["context_hash"] = hashlib.sha1(fingerprint.encode("utf-8")).hexdigest()[:16]
+    return position
+
+
+def render_position_text(position: dict[str, Any]) -> str:
+    """把持仓上下文压成给模型看的条目文本（数字全部已算好，禁止模型自己推）。"""
+    if not position.get("has_trades"):
+        return (
+            "【我的持仓与买卖记录】\n"
+            "该标的在我的交易账本里没有任何成交（还没建过仓）。"
+            "不要假设我持有它，也不要给建仓建议；position_view 留空。"
+        )
+
+    lines: list[str] = ["【我的持仓与买卖记录】（来自本地交易账本，非行情数据）"]
+
+    if position.get("has_position"):
+        lines.append(
+            f"持仓：{position['quantity']} 股，成本 {position['avg_cost']:.3f}（含买入手续费），"
+            f"现价 {position['close']} → 浮动 {_money(position['unrealized_pnl'])} 元"
+            f"（{_pct_text(position['unrealized_pct'])}），"
+            f"最早建仓 {position['first_buy_date']}，持有 {position['hold_days']} 天"
+        )
+    else:
+        lines.append(
+            f"持仓：当前空仓（该标的已清仓，累计 {position['trade_count']} 笔成交）"
+        )
+
+    if position.get("closed_count"):
+        lines.append(
+            f"已实现：平仓 {position['closed_count']} 次（{position['wins']} 胜 "
+            f"{position['losses']} 负，胜率 {round((position['win_rate'] or 0) * 100)}%），"
+            f"累计 {_money(position['realized_pnl'])} 元"
+        )
+    else:
+        lines.append("已实现：该标的还没有平仓记录")
+
+    if position.get("stop_loss"):
+        extra = []
+        if position.get("stop_from_close_pct") is not None:
+            extra.append(f"距现价 {_pct_text(position['stop_from_close_pct'])}")
+        if position.get("stop_from_cost_pct") is not None:
+            extra.append(f"距成本 {_pct_text(position['stop_from_cost_pct'])}")
+        lines.append(
+            f"止损价：{position['stop_loss']:.2f}（{position['stop_loss_date']} 填写"
+            + ("，" + "，".join(extra) if extra else "")
+            + "）"
+        )
+    else:
+        lines.append("止损价：未填写（当时没设止损）")
+
+    if position.get("target_price"):
+        lines.append(
+            f"目标价：{position['target_price']:.2f}（{position['target_date']} 填写，"
+            f"距现价 {_pct_text(position['target_from_close_pct'])}）"
+        )
+    else:
+        lines.append("目标价：未填写")
+
+    context_bits = []
+    if position.get("reason"):
+        context_bits.append(f"当时写的买入逻辑（{position['reason_date']}）：「{position['reason']}」")
+    if position.get("plan"):
+        context_bits.append(f"当时的计划：「{position['plan']}」")
+    if position.get("tags"):
+        context_bits.append(f"标签「{'、'.join(position['tags'])}」")
+    if position.get("emotion"):
+        context_bits.append(f"情绪「{position['emotion']}」")
+    if context_bits:
+        lines.append("；".join(context_bits))
+
+    last_buy, last_sell = position.get("last_buy"), position.get("last_sell")
+    if last_buy:
+        lines.append(
+            f"最近一次买入：{last_buy['trade_date']} {last_buy['price']} × {last_buy['quantity']} 股"
+        )
+    if last_sell:
+        pnl = f"，该笔 {_money(last_sell['pnl'])} 元" if last_sell.get("pnl") is not None else ""
+        lines.append(
+            f"最近一次卖出：{last_sell['trade_date']} {last_sell['price']} × {last_sell['quantity']} 股{pnl}"
+        )
+
+    if position.get("recent"):
+        lines.append(f"最近成交（新→旧，最多 {POSITION_TRADE_LIMIT} 笔）：")
+        for item in position["recent"]:
+            tag = f"，{'/'.join(item['tags'])}" if item["tags"] else ""
+            pnl = f"，平仓 {_money(item['pnl'])}" if item["pnl"] is not None else ""
+            note = f"，备注：{item['reason']}" if item["reason"] else ""
+            lines.append(
+                f"- {item['trade_date']} {'买入' if item['side'] == 'buy' else '卖出'} "
+                f"{item['price']} × {item['quantity']} 股{tag}{pnl}{note}"
+            )
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
 # 降级诊断：没有大模型也给出可核对的结构结论
 # --------------------------------------------------------------------------- #
 
@@ -332,7 +649,109 @@ def _dedupe_levels(levels: Sequence[Level], limit: int = 3) -> list[Level]:
     return out
 
 
-def build_fallback(metrics: dict[str, Any], reason: str) -> DiagnosisPayload:
+def build_position_view(
+    metrics: dict[str, Any], position: dict[str, Any], reason: str
+) -> PositionView:
+    """降级模式下的持仓判断：只做事实陈述与机械对照，不冒充分析。
+
+    规则版不能像模型那样读「逻辑是否失效」，但能把三件可核对的事说清楚：
+    现价相对成本在哪、止损与最近支撑谁高谁低、离止损还有多少缓冲。
+    """
+    if not position.get("has_trades"):
+        return PositionView()
+    if not position.get("has_position"):
+        last = position.get("last_sell") or position.get("last_buy") or {}
+        return PositionView(
+            verdict=VERDICT_FLAT,
+            cost_comment=(
+                f"该标的已清仓，累计 {position['closed_count']} 次平仓、"
+                f"已实现 {_money(position['realized_pnl'])} 元"
+                + (f"，最近一次卖出 {last.get('trade_date')} @{last.get('price')}" if last else "")
+            ),
+            stop_note="空仓状态下止损/目标价不生效。",
+            advice=[f"规则降级模式（{reason}）不生成持仓动作，只做数据核对。"],
+        )
+
+    close = metrics.get("close") or position.get("close")
+    avg = position.get("avg_cost")
+    stop = position.get("stop_loss")
+    target = position.get("target_price")
+    flow = position.get("unrealized_pnl")
+    pct = position.get("unrealized_pct")
+
+    supports = [
+        (name, value)
+        for name, value in (
+            ("MA5", metrics.get("ma5")),
+            ("MA20", metrics.get("ma20")),
+            ("MA60", metrics.get("ma60")),
+            ("MA120", metrics.get("ma120")),
+            ("MA250", metrics.get("ma250")),
+            ("20 日低点", metrics.get("low_20")),
+        )
+        if value and close and float(value) < float(close)
+    ]
+    supports.sort(key=lambda item: float(item[1]), reverse=True)
+    nearest = supports[0] if supports else None
+
+    if stop and close and float(close) <= float(stop):
+        verdict = "逻辑已失效"
+    elif close and avg and float(close) < float(avg) and not metrics.get("above_ma20"):
+        verdict = "逻辑部分失效"
+    else:
+        verdict = "逻辑仍成立"
+
+    cost_comment = (
+        f"现价 {close} 相对成本 {avg:.3f} {_pct_text(pct)}（{_money(flow)} 元），"
+        f"位于 20 日区间 {metrics.get('range_position_20')}% 分位"
+        if close and avg
+        else "没有可用的成本或现价，无法横向比较。"
+    )
+
+    if not stop:
+        stop_note = "这笔仓位当时没填止损价，结构上最低的参照是" + (
+            f"{nearest[0]} {float(nearest[1]):.2f}" if nearest else "无（下方没有明确支撑）"
+        ) + "。"
+        advice = [
+            f"若收盘跌破{(nearest[0] + ' ' + format(float(nearest[1]), '.2f')) if nearest else '区间低点'}，"
+            "当前持仓就失去结构参照，届时按规则结论该减仓或离场。"
+        ]
+    else:
+        if nearest and float(nearest[1]) < float(stop):
+            buffer_pct = round((float(stop) / float(nearest[1]) - 1) * 100, 2)
+            stop_note = (
+                f"止损 {float(stop):.2f} 位于最近支撑 {nearest[0]} {float(nearest[1]):.2f} 之上 "
+                f"{buffer_pct:+.2f}%，支撑先被打到、止损可能还没触及。"
+            )
+        elif nearest:
+            buffer_pct = round((float(nearest[1]) / float(stop) - 1) * 100, 2)
+            stop_note = (
+                f"止损 {float(stop):.2f} 低于最近支撑 {nearest[0]} {float(nearest[1]):.2f} "
+                f"{buffer_pct:.2f}%，留了缓冲，但跌破支撑后基本没有二次参照。"
+            )
+        else:
+            stop_note = f"止损 {float(stop):.2f}，下方没有可对照的均线或区间低点。"
+        advice = [
+            f"若日线收盘跌破 {float(stop):.2f}（你的止损），视为原买入逻辑失效。"
+            + (f"目标 {float(target):.2f} 未到时先按止损纪律执行。" if target else "")
+        ]
+
+    if target and close:
+        advice.append(
+            f"目标 {float(target):.2f}（距现价 {_pct_text(position.get('target_from_close_pct'))}）："
+            "到位后先按计划处理，不要因为当天放量就临时上移预期。"
+        )
+    return PositionView(
+        verdict=verdict,
+        cost_comment=cost_comment,
+        stop_note=stop_note,
+        advice=advice,
+    )
+
+
+def build_fallback(
+    metrics: dict[str, Any], reason: str, position: dict[str, Any] | None = None
+) -> DiagnosisPayload:
     close = metrics.get("close")
     ma5, ma20, ma60 = metrics.get("ma5"), metrics.get("ma20"), metrics.get("ma60")
 
@@ -409,6 +828,7 @@ def build_fallback(metrics: dict[str, Any], reason: str) -> DiagnosisPayload:
             resistance=_dedupe_levels(resistance),
         ),
         volume_price=VolumePriceBlock(verdict=verdict, comment=comment),
+        position_view=build_position_view(metrics, position or {}, reason),
         risk=[f"大模型不可用（{reason}），本结论由规则按均线与量能生成，仅供数据核对。"],
         watch=["补齐 LLM_API_KEY 后可获得完整的结构解读与关键位论证。"],
         one_line=f"{label}（规则生成）：收盘 {close}，近 20 日 {metrics.get('ret_20')}%",
@@ -427,12 +847,14 @@ def load_cached(conn: sqlite3.Connection, symbol: str, trade_date: str, model: s
     ).fetchone()
     if not row:
         return None
+    keys = row.keys()
     return {
         "structured": json.loads(row["structured"]),
         "model": row["model"],
         "degraded": bool(row["degraded"]),
         "created_at": row["created_at"],
         "bars": row["bars"],
+        "context_hash": row["context_hash"] if "context_hash" in keys else None,
     }
 
 
@@ -445,21 +867,24 @@ def save_diagnosis(
     payload: DiagnosisPayload,
     bars: int,
     degraded: bool,
+    context_hash: str,
 ) -> str:
     created_at = _now()
     with conn:
         conn.execute(
             """
-            INSERT INTO stock_diagnosis (symbol, trade_date, model, structured, bars, degraded, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO stock_diagnosis
+                (symbol, trade_date, model, structured, bars, context_hash, degraded, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (symbol, trade_date, model) DO UPDATE SET
                 structured = excluded.structured,
                 bars = excluded.bars,
+                context_hash = excluded.context_hash,
                 degraded = excluded.degraded,
                 created_at = excluded.created_at
             """,
             (symbol, trade_date, model, json.dumps(payload.model_dump(), ensure_ascii=False),
-             bars, 1 if degraded else 0, created_at),
+             bars, context_hash, 1 if degraded else 0, created_at),
         )
     return created_at
 
@@ -479,6 +904,7 @@ class DiagnosisResult:
     cached: bool
     created_at: str
     bars: int
+    position: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -509,6 +935,8 @@ def diagnose(
     metrics["name"] = name
 
     trade_date = metrics["trade_date"]
+    position = build_position(conn, symbol, close=metrics["close"], trade_date=trade_date)
+
     # 模型链上每个模型的缓存都查一遍：混元算过就用混元那行，混元不可用
     # 落到 DeepSeek 时用 DeepSeek 那行，互不覆盖（缓存键含 model）。
     providers = iter_providers(settings)
@@ -519,7 +947,10 @@ def diagnose(
             cached = load_cached(conn, symbol, trade_date, candidate_model)
             # 缓存是用多少根日线算的，必须和这次窗口一致；
             # 否则改了 lookback 还继续返回按旧窗口算出的结论。
+            # 持仓指纹也要一致：当天补记一笔成交后，旧的「空仓判断」不能再复用。
             if not cached or cached.get("bars") != metrics["bars"]:
+                continue
+            if cached.get("context_hash") != position["context_hash"]:
                 continue
             return DiagnosisResult(
                 symbol=symbol,
@@ -531,6 +962,7 @@ def diagnose(
                 cached=True,
                 created_at=cached["created_at"],
                 bars=metrics["bars"],
+                position=position,
             )
 
     degraded = False
@@ -543,7 +975,12 @@ def diagnose(
     if providers:
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": render_metrics_text(metrics, name)},
+            {
+                "role": "user",
+                "content": render_metrics_text(metrics, name)
+                + "\n\n"
+                + render_position_text(position),
+            },
         ]
         try:
             raw_text, provider = call_llm_with_provider(messages, settings)
@@ -569,13 +1006,13 @@ def diagnose(
             used_model = FALLBACK_MODEL
             used_provider = None
             error_note = str(exc)
-            payload = build_fallback(metrics, error_note)
+            payload = build_fallback(metrics, error_note, position)
     else:
         degraded = True
         used_model = FALLBACK_MODEL
         used_provider = None
         error_note = "未配置 LLM_API_KEY"
-        payload = build_fallback(metrics, error_note)
+        payload = build_fallback(metrics, error_note, position)
 
     created_at = save_diagnosis(
         conn,
@@ -585,6 +1022,7 @@ def diagnose(
         payload=payload,
         bars=metrics["bars"],
         degraded=degraded,
+        context_hash=position["context_hash"],
     )
 
     meta: dict[str, Any] = {
@@ -605,6 +1043,7 @@ def diagnose(
         cached=False,
         created_at=created_at,
         bars=metrics["bars"],
+        position=position,
         meta=meta,
     )
 
@@ -620,6 +1059,7 @@ def to_response(result: DiagnosisResult) -> dict[str, Any]:
         "cached": result.cached,
         "created_at": result.created_at,
         "metrics": result.metrics,
+        "position": result.position,
         "result": result.payload.model_dump(),
         "meta": result.meta,
     }

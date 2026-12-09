@@ -355,6 +355,14 @@ export interface DiagnoseLevel {
   reason: string
 }
 
+/** 模型绑定当前持仓的那段结论（无账本数据时字段为空，前端隐藏） */
+export interface DiagnosePositionView {
+  verdict: string
+  cost_comment: string
+  stop_note: string
+  advice: string[]
+}
+
 export interface DiagnoseResult {
   symbol: string
   name: string | null
@@ -362,6 +370,7 @@ export interface DiagnoseResult {
   trend: { label: string; strength: string; reasons: string[] }
   levels: { support: DiagnoseLevel[]; resistance: DiagnoseLevel[] }
   volume_price: { verdict: string; comment: string }
+  position_view?: DiagnosePositionView
   risk: string[]
   watch: string[]
   one_line: string
@@ -392,6 +401,39 @@ export interface DiagnoseMetrics {
   [key: string]: unknown
 }
 
+/** 喂给模型、也回给前端的持仓上下文（同样口径给 /api/analyze 用） */
+export interface DiagnosePosition {
+  has_trades: boolean
+  has_position: boolean
+  trade_count: number
+  quantity: number
+  avg_cost: number | null
+  cost_basis: number | null
+  close: number | null
+  unrealized_pnl: number | null
+  unrealized_pct: number | null
+  hold_days: number | null
+  first_buy_date: string | null
+  realized_pnl: number
+  closed_count: number
+  wins: number
+  losses: number
+  win_rate: number | null
+  stop_loss: number | null
+  stop_loss_date: string | null
+  stop_from_close_pct: number | null
+  stop_from_cost_pct: number | null
+  target_price: number | null
+  target_date: string | null
+  target_from_close_pct: number | null
+  reason: string | null
+  reason_date: string | null
+  plan: string | null
+  emotion: string | null
+  tags: string[]
+  context_hash: string
+}
+
 export interface DiagnoseResponse {
   symbol: string
   name: string | null
@@ -402,6 +444,7 @@ export interface DiagnoseResponse {
   cached: boolean
   created_at: string
   metrics: DiagnoseMetrics
+  position?: DiagnosePosition
   result: DiagnoseResult
   meta?: {
     error?: string | null
