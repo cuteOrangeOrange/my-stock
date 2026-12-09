@@ -5,6 +5,8 @@ import { fmtSigned, signedAmount } from '../lib/format'
 
 interface Props {
   onImported: (result: ScreenshotImportResult) => void
+  /** 作为主路径嵌在表单里时直接展开；单独用时仍然默认收起 */
+  defaultOpen?: boolean
 }
 
 /** 一行成交在列表里的唯一键（同一天可能同价同量多笔，用序号兜底） */
@@ -59,7 +61,7 @@ async function fallbackImageFile(data: DataTransfer | null): Promise<File | null
   return null
 }
 
-export function ScreenshotImport({ onImported }: Props) {
+export function ScreenshotImport({ onImported, defaultOpen = false }: Props) {
   const [parsing, setParsing] = useState(false)
   const [importing, setImporting] = useState(false)
   const [parsed, setParsed] = useState<ScreenshotParseResponse | null>(null)
@@ -69,7 +71,7 @@ export function ScreenshotImport({ onImported }: Props) {
   const [dragging, setDragging] = useState(false)
   // 默认收起：手动录单才是主路径，截图只是「有就顺手用」的旁路。
   // 收起时粘贴监听与隐藏的 file input 仍然挂着，⌘V / 拖拽随时可用，一识别就自动展开。
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(defaultOpen)
   const fileRef = useRef<HTMLInputElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
 

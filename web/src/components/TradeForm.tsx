@@ -64,6 +64,8 @@ export function TradeForm({
   const [error, setError] = useState<string | null>(null)
   const [ok, setOk] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  // 日常都是粘贴交割单，手填只是补录：默认折叠，点开才占地方
+  const [manualOpen, setManualOpen] = useState(false)
 
   const latestClose = useMemo(
     () => rows.find((row) => row.symbol === symbol)?.close ?? null,
@@ -312,32 +314,57 @@ export function TradeForm({
     <Card>
       <CardHeader
         title="交易复盘记录"
-        subtitle="手填为主：选标的带出价格，金额与股数互算，止损一键填"
+        subtitle="粘贴交割单即入账；要手填就在下面点「展开」"
         right={
-          <div className="flex rounded-lg border border-line-2 bg-input p-0.5 text-[11px]">
-            {(['buy', 'sell'] as Side[]).map((item) => (
-              <button
-                key={item}
-                type="button"
-                onClick={() => setSide(item)}
-                className={`rounded-md px-2.5 py-1 transition ${
-                  side === item
-                    ? item === 'buy'
-                      ? 'bg-up-soft text-up'
-                      : 'bg-down-soft text-down'
-                    : 'text-subtle hover:text-ink-2'
-                }`}
-              >
-                {item === 'buy' ? '买入' : '卖出'}
-              </button>
-            ))}
-          </div>
+          manualOpen ? (
+            <div className="flex rounded-lg border border-line-2 bg-input p-0.5 text-[11px]">
+              {(['buy', 'sell'] as Side[]).map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => setSide(item)}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    side === item
+                      ? item === 'buy'
+                        ? 'bg-up-soft text-up'
+                        : 'bg-down-soft text-down'
+                      : 'text-subtle hover:text-ink-2'
+                  }`}
+                >
+                  {item === 'buy' ? '买入' : '卖出'}
+                </button>
+              ))}
+            </div>
+          ) : null
         }
       />
 
-      <form onSubmit={handleSubmit} className="space-y-2.5 px-4 py-3">
-        {/* 截图导入收成一条：默认不占地方，⌘V / 选图仍然随时可用 */}
-        <ScreenshotImport onImported={onImported} />
+      <form onSubmit={handleSubmit} className="space-y-2 px-4 py-3">
+        {/* 主路径：粘贴 / 选图，进来就能用 */}
+        <ScreenshotImport onImported={onImported} defaultOpen />
+
+        <div className="rounded-xl border border-line-2 bg-soft/50">
+          <button
+            type="button"
+            aria-expanded={manualOpen}
+            onClick={() => setManualOpen((value) => !value)}
+            className="flex w-full items-center gap-2 px-2.5 py-2 text-left"
+          >
+            <span className="shrink-0 text-[11.5px] font-medium text-ink-2">手动录入</span>
+            <span className="min-w-0 truncate text-[10px] text-faint">
+              {symbol
+                ? `${symbol} ${watchlist.find((item) => item.symbol === symbol)?.name ?? ''} · ${
+                    priceNum > 0 ? priceNum.toFixed(2) : '—'
+                  } · ${side === 'buy' ? '买入' : '卖出'}`
+                : '补录单笔：选标的、填价格、记止损'}
+            </span>
+            <span className="ml-auto shrink-0 rounded border border-line-2 px-1.5 py-[1px] text-[10px] text-subtle">
+              {manualOpen ? '收起' : '展开'}
+            </span>
+          </button>
+
+          {manualOpen ? (
+            <div className="space-y-2.5 border-t border-line px-2.5 pb-2.5 pt-2">
 
         <div className="grid grid-cols-2 gap-2.5">
           <div>
@@ -756,6 +783,9 @@ export function TradeForm({
         >
           {submitting ? '提交中…' : side === 'buy' ? '记录买入' : '记录卖出'}
         </button>
+            </div>
+          ) : null}
+        </div>
       </form>
     </Card>
   )
