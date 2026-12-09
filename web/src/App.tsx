@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  Attribution,
   Bar,
   PairSummary,
   ScreenshotImportResult,
@@ -20,6 +21,7 @@ import { TradeForm } from './components/TradeForm'
 import { TradeLog } from './components/TradeLog'
 import { StatsPanel } from './components/StatsPanel'
 import { TagStatsPanel } from './components/TagStatsPanel'
+import { AttributionPanel } from './components/AttributionPanel'
 import { DiagnoseDrawer } from './components/DiagnoseDrawer'
 import { todayISO } from './lib/format'
 import { useTheme } from './hooks/useTheme'
@@ -46,6 +48,7 @@ export default function App() {
   const [stats, setStats] = useState<TradeStats | null>(null)
   /** 按买入标签拆的战法战绩 */
   const [tagStats, setTagStats] = useState<TagStats | null>(null)
+  const [attribution, setAttribution] = useState<Attribution | null>(null)
   const [status, setStatus] = useState<'loading' | 'online' | 'offline'>('loading')
   const [banner, setBanner] = useState<string | null>(null)
   const [chartLoading, setChartLoading] = useState(false)
@@ -67,15 +70,18 @@ export default function App() {
 
   // 不再只拉「今天」：默认最近 50 笔，按日期倒序，面板里按天分组展示
   const loadTrades = useCallback(async () => {
-    const [list, stat, byTag] = await Promise.all([
+    const [list, stat, byTag, byAttribution] = await Promise.all([
       api.trades(undefined, undefined, tradeLimit),
       api.stats(undefined, today),
       api.tagStats(),
+      // 归因面板挂了也不能拖垮整页刷新：只是少一块图，交易记录还能看
+      api.attribution().catch(() => null),
     ])
     setTrades(list.items)
     setTradeTotal(list.total)
     setStats(stat)
     setTagStats(byTag)
+    setAttribution(byAttribution)
   }, [today, tradeLimit])
 
   const lastAutoSync = useRef(0)
@@ -405,7 +411,11 @@ export default function App() {
                 setRange(value)
               }}
             />
-            <StatsPanel stats={stats} />
+            {/* 「近 30 日表现」和「买卖点归因」并排；窄屏自动摞起来 */}
+            <div className="grid grid-cols-1 items-start gap-4 min-[1280px]:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
+              <StatsPanel stats={stats} />
+              <AttributionPanel data={attribution} loading={refreshing} />
+            </div>
             <TagStatsPanel stats={tagStats} loading={refreshing} />
           </section>
 

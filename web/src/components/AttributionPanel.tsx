@@ -1,0 +1,200 @@
+import type { Attribution, AttributionRow } from '../types'
+import { trendColor } from '../lib/format'
+import { Card, CardHeader } from './ui'
+
+interface Props {
+  data: Attribution | null
+  loading?: boolean
+}
+
+/** 后端给的兜底分组名，样式上要弱化，别和真实分组抢注意力 */
+const UNTAGGED = '未打标签'
+const NO_EMOTION = '未记情绪'
+
+function money(value: number): string {
+  if (value === 0) return '0'
+  const sign = value > 0 ? '+' : '−'
+  return `${sign}${Math.abs(value).toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
+}
+
+/**
+ * 一行 = 一个分组（一个买入逻辑标签 / 一种当时情绪）。
+ *
+ * 视觉上只回答两件事：这条「笔数多少、赢面多大、一共赚还是亏」。
+ * 挣钱的组条形朝右（红），亏钱的朝左（绿），互相之间的长度以本维度最大绝对值归一，
+ * 所以「哪类在贡献利润、哪类在制造亏损」不用读数字也能看出来。
+ */
+function Row({ item, maxAbs }: { item: AttributionRow; maxAbs: number }) {
+  const fallback = item.label === UNTAGGED || item.label === NO_EMOTION
+  const pending = item.closed_count === 0
+  const width = maxAbs > 0 ? Math.min(100, (Math.abs(item.realized_pnl) / maxAbs) * 100) : 0
+  const positive = item.realized_pnl >= 0
+  return (
+    <div
+      className={`grid grid-cols-[minmax(0,1fr)_38px_44px_74px] items-center gap-2 px-4 py-[7px] ${
+        item.small_sample ? 'opacity-65' : ''
+      }`}
+      title={[
+        `${item.label}：已平仓 ${item.closed_count} 笔（${item.wins} 胜 / ${item.losses} 负${
+          item.flat ? ` / ${item.flat} 平` : ''
+        }）`,
+        item.avg_pnl != null ? `平均每笔 ${money(item.avg_pnl)}` : null,
+        item.avg_win != null ? `平均赚 ${money(item.avg_win)}` : null,
+        item.avg_loss != null ? `平均亏 ${money(item.avg_loss)}` : null,
+        item.open_count ? `持仓中 ${item.open_count} 笔（还没平仓，不进胜率）` : null,
+        item.last_sell_date ? `最近平仓 ${item.last_sell_date}` : null,
+        item.small_sample ? `样本不足 ${item.closed_count} 笔，胜率仅供参考` : null,
+      ]
+        .filter(Boolean)
+        .join('\n')}
+    >
+      <div className="min-w-0">
+        <div className="flex items-baseline gap-1.5">
+          <span className={`truncate text-[12px] ${fallback ? 'text-subtle' : 'text-ink-2'}`}>
+            {item.label}
+          </span>
+          {pending && item.open_count > 0 ? (
+            <span className="shrink-0 text-[9.5px] text-faint">持仓 {item.open_count}</span>
+          ) : null}
+        </div>
+        {/* 中轴对称的发散条：向右红＝贡献利润，向左绿＝制造亏损，长度按本维度最大绝对值归一 */}
+        <div className="relative mt-1 h-1 w-full rounded-full bg-soft">
+          {pending ? null : (
+            <>
+              <span className="absolute left-1/2 top-[-1px] h-[6px] w-px -translate-x-1/2 bg-line-2" />
+              <div
+                className={`absolute top-0 h-full rounded-full ${positive ? 'bg-up' : 'bg-down'}`}
+                style={{
+                  opacity: 0.85,
+                  width: `${Math.max(width / 2, 1)}%`,
+                  ...(positive ? { left: '50%' } : { right: '50%' }),
+                }}
+              />
+            </>
+          )}
+        </div>
+      </div>
+      <div className="tnum text-right text-[11.5px] text-muted">
+        {pending ? '—' : item.closed_count}
+      </div>
+      <div
+        className={`tnum text-right text-[11.5px] ${
+          pending || item.win_rate == null
+            ? 'text-faint'
+            : item.win_rate >= 0.5
+              ? 'text-up'
+              : 'text-down'
+        }`}
+      >
+        {pending || item.win_rate == null ? '—' : `${Math.round(item.win_rate * 100)}%`}
+      </div>
+      <div
+        className={`tnum text-right text-[12px] ${
+          pending ? 'text-faint' : trendColor(item.realized_pnl)
+        }`}
+      >
+        {pending ? '—' : money(item.realized_pnl)}
+      </div>
+    </div>
+  )
+}
+
+function Section({
+  title,
+  hint,
+  rows,
+  maxAbs,
+}: {
+  title: string
+  hint: string
+  rows: AttributionRow[]
+  /** 两个分组维度共用一个刻度，跨维度比长度才有意义 */
+  maxAbs: number
+}) {
+  const closed = rows.filter((item) => item.closed_count > 0)
+  const openOnly = rows.filter((item) => item.closed_count === 0)
+  return (
+    <div>
+      <div className="flex items-center justify-between px-4 pb-1 pt-2">
+        <span className="text-[11px] text-subtle">{title}</span>
+        <span className="text-[9.5px] text-faint">{hint}</span>
+      </div>
+      <div className="grid grid-cols-[minmax(0,1fr)_38px_44px_74px] gap-2 border-b border-line px-4 pb-1 text-[9.5px] text-faint">
+        <span>分组</span>
+        <span className="text-right">笔数</span>
+        <span className="text-right">胜率</span>
+        <span className="text-right">已实现盈亏</span>
+      </div>
+      {rows.length === 0 ? (
+        <p className="px-4 py-3 text-[11px] text-faint">还没有可归因的平仓记录</p>
+      ) : (
+        <>
+          {closed.map((item) => (
+            <Row key={item.label} item={item} maxAbs={maxAbs} />
+          ))}
+          {/* 只持仓没平仓的组单独沉底，免得和「亏了钱」混在一起看 */}
+          {openOnly.length > 0 ? (
+            <div className="border-t border-line/60">
+              {openOnly.map((item) => (
+                <Row key={item.label} item={item} maxAbs={maxAbs} />
+              ))}
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  )
+}
+
+function pct(value: number | null): string {
+  return value == null ? '—' : `${Math.round(value * 100)}%`
+}
+
+export function AttributionPanel({ data, loading = false }: Props) {
+  const summary = data?.summary
+  // 逻辑和情绪两块共用一个刻度：否则「标签 +4200」和「情绪 −4000」的条形看着一样长
+  const maxAbs = [...(data?.tags ?? []), ...(data?.emotions ?? [])].reduce(
+    (max, item) => Math.max(max, Math.abs(item.realized_pnl)),
+    0,
+  )
+  const lowCoverage =
+    summary?.tag_coverage != null && summary.tag_coverage < 0.5 && summary.buy_count > 0
+
+  return (
+    <Card>
+      <CardHeader
+        title="买卖点归因分析"
+        subtitle="FIFO 已实现口径 · 按买入侧属性归因"
+        right={
+          <span className="text-[10px] text-faint">
+            {summary ? `平仓 ${summary.closed_count} 笔 · ${money(summary.realized_pnl)}` : '—'}
+          </span>
+        }
+      />
+
+      {loading && !data ? (
+        <p className="px-4 py-6 text-[11px] text-faint">加载中…</p>
+      ) : (
+        <>
+          <Section
+            title="按买入逻辑归因"
+            hint={`标签覆盖 ${pct(summary?.tag_coverage ?? null)}`}
+            rows={data?.tags ?? []}
+            maxAbs={maxAbs}
+          />
+          <Section
+            title="按当时情绪"
+            hint={`情绪覆盖 ${pct(summary?.emotion_coverage ?? null)}`}
+            rows={data?.emotions ?? []}
+            maxAbs={maxAbs}
+          />
+          <p className="border-t border-line px-4 py-2 text-[9.5px] leading-relaxed text-faint">
+            {lowCoverage
+              ? `只有 ${pct(summary?.tag_coverage ?? null)} 的买入打了标签，下面这些分组还说明不了问题；补完标签再看结论。`
+              : '一笔买入带多个标签时会在每个标签下各算一次，因此各组盈亏相加不等于账户总盈亏；未平仓只计笔数，不进胜率。'}
+          </p>
+        </>
+      )}
+    </Card>
+  )
+}

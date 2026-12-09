@@ -217,6 +217,38 @@ export interface TagScore {
   open_cost: number
 }
 
+/** 归因面板的一行：一个标签组或一个情绪组 */
+export interface AttributionRow {
+  label: string
+  closed_count: number
+  wins: number
+  losses: number
+  flat: number
+  win_rate: number | null
+  realized_pnl: number
+  avg_pnl: number | null
+  avg_win: number | null
+  avg_loss: number | null
+  small_sample: boolean
+  last_sell_date: string | null
+  open_count: number
+}
+
+export interface Attribution {
+  range: { start: string | null; end: string | null }
+  params: { min_sample: number; note: string }
+  summary: {
+    closed_count: number
+    realized_pnl: number
+    buy_count: number
+    open_count: number
+    tag_coverage: number | null
+    emotion_coverage: number | null
+  }
+  tags: AttributionRow[]
+  emotions: AttributionRow[]
+}
+
 export interface TagStats {
   range: { start: string | null; end: string | null }
   params: { min_sample: number; note: string }

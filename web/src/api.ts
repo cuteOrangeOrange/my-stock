@@ -9,6 +9,7 @@ import type {
   StockName,
   SyncResult,
   TagStats,
+  Attribution,
   TradeCreate,
   TradeList,
   TradePairs,
@@ -229,6 +230,15 @@ export const api = {
   /** FIFO 配对（K 线连线与点选定位） */
   pairs: (symbol: string) =>
     request<TradePairs>(`/api/trades/pairs?symbol=${encodeURIComponent(symbol)}`),
+
+  /** 买卖点归因：按买入逻辑 / 当时情绪分组 */
+  attribution: (start?: string, end?: string) => {
+    const query = new URLSearchParams()
+    if (start) query.set('start', start)
+    if (end) query.set('end', end)
+    const suffix = query.toString() ? `?${query}` : ''
+    return request<Attribution>(`/api/trades/attribution${suffix}`)
+  },
 
   tagStats: (start?: string, end?: string) => {
     const query = new URLSearchParams()

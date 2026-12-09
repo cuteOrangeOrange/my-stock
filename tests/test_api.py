@@ -265,6 +265,77 @@ def test_old_trade_log_gets_new_columns(tmp_path):
         check.close()
 
 
+def test_attribution_groups_by_tag_and_emotion(client):
+    """同一份 FIFO 切片按「标签」「情绪」两个维度各切一刀，口径要能对上账。"""
+    # 买① 100股@10（突破买入 / 冷静）→ 买② 100股@12（回踩支撑 / 急躁）
+    _post_trade(
+        client, trade_date="2024-01-02", price=10.0, quantity=100, fee=0.0,
+        tags=["突破买入"], emotion="冷静",
+    )
+    _post_trade(
+        client, trade_date="2024-01-03", price=12.0, quantity=100, fee=0.0,
+        tags=["回踩支撑"], emotion="急躁",
+    )
+    # 卖 150股@13 → 打穿两批：100股 +300、50股 +50（手续费 0，便于核对）
+    _post_trade(
+        client, side="sell", trade_date="2024-01-04", price=13.0, quantity=150, fee=0.0
+    )
+
+    data = client.get("/api/trades/attribution").json()
+    assert data["summary"]["closed_count"] == 1          # 一笔卖出只算一次
+    assert data["summary"]["realized_pnl"] == pytest.approx(350.0)
+    assert data["summary"]["open_count"] == 1            # 还剩 50 股没卖
+    assert data["summary"]["tag_coverage"] == 1.0
+    assert data["summary"]["emotion_coverage"] == 1.0
+
+    tags = {row["label"]: row for row in data["tags"]}
+    assert tags["突破买入"]["realized_pnl"] == pytest.approx(300.0)
+    assert tags["突破买入"]["closed_count"] == 1
+    assert tags["突破买入"]["win_rate"] == 1.0
+    assert tags["回踩支撑"]["realized_pnl"] == pytest.approx(50.0)
+    # 两批各自的盈亏相加 = 这笔卖出的总盈亏
+    assert sum(row["realized_pnl"] for row in data["tags"]) == pytest.approx(350.0)
+
+    emotions = {row["label"]: row for row in data["emotions"]}
+    assert emotions["冷静"]["realized_pnl"] == pytest.approx(300.0)
+    assert emotions["急躁"]["realized_pnl"] == pytest.approx(50.0)
+
+
+def test_attribution_sorts_by_pnl_and_fills_empty_groups(client):
+    """亏钱的组沉到下面；没打标签 / 没记情绪单独成组，不能和「赚 0」混在一起。"""
+    # 赚钱的一笔：600519 买 100@10 → 卖 100@12（+200）
+    _post_trade(
+        client, trade_date="2024-01-02", price=10.0, quantity=100, fee=0.0,
+        tags=["突破买入"], emotion="冷静",
+    )
+    _post_trade(client, side="sell", trade_date="2024-01-03", price=12.0, quantity=100, fee=0.0)
+    # 亏钱的一笔：000001 买 100@10 → 卖 100@8（−200），既没标签也没情绪
+    # tags=[] / emotion=None 显式清掉，否则会带上 _post_trade 的默认值
+    _post_trade(
+        client, symbol="000001", trade_date="2024-01-02", price=10.0, quantity=100, fee=0.0,
+        tags=[], emotion=None,
+    )
+    _post_trade(
+        client, symbol="000001", side="sell", trade_date="2024-01-04", price=8.0, quantity=100, fee=0.0
+    )
+
+    data = client.get("/api/trades/attribution").json()
+    assert [row["label"] for row in data["tags"]][0] == "突破买入"
+    assert data["tags"][-1]["label"] == "未打标签"
+    assert data["tags"][-1]["realized_pnl"] == pytest.approx(-200.0)
+    assert [row["label"] for row in data["emotions"]][0] == "冷静"
+    assert data["emotions"][-1]["label"] == "未记情绪"
+    assert data["summary"]["tag_coverage"] == 0.5        # 4 笔买入里 2 笔带标签
+    assert data["summary"]["realized_pnl"] == pytest.approx(0.0)
+
+
+def test_attribution_empty_db(client):
+    data = client.get("/api/trades/attribution").json()
+    assert data["tags"] == [] and data["emotions"] == []
+    assert data["summary"]["closed_count"] == 0
+    assert data["summary"]["tag_coverage"] is None
+
+
 def test_api_token_guards_writes(tmp_path):
     guarded = replace(Settings(), db_path=tmp_path / "guarded.db", api_token="s3cret")
     init_db(guarded.db_path)

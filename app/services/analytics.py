@@ -110,6 +110,8 @@ def fifo_segments(
                     "buy_time": trade.get("trade_time"),
                     "buy_price": price,
                     "tags": [str(tag) for tag in (trade.get("tags") or [])],
+                    # 归因面板要按「当时情绪」分组，情绪也随身带到平仓切段上
+                    "emotion": trade.get("emotion"),
                 }
             )
             continue
@@ -155,6 +157,7 @@ def fifo_segments(
                     "pnl_pct": round((price / lot["unit_cost"] - 1) * 100, 2),
                     "hold_days": _days_between(lot["buy_date"], trade["trade_date"]),
                     "tags": lot["tags"],
+                    "emotion": lot.get("emotion"),
                 }
             )
 
