@@ -10,6 +10,8 @@ interface Props {
   selected: string | null
   rows: SnapshotRow[]
   positions: Position[]
+  /** 最近的交易记录：用来「沿用上一笔逻辑 / 止损」，不额外发请求 */
+  trades: Trade[]
   onCreated: (trade: Trade) => void
   onImported: (result: ScreenshotImportResult) => void
 }
@@ -23,10 +25,21 @@ const RISK_BUDGET_PCT = 2
 const AUTO_STOP_PCT = 6
 
 const fieldClass =
-  'w-full rounded-lg border border-line-2 bg-input px-2.5 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/10'
-const labelClass = 'mb-1.5 block text-[11px] text-subtle'
+  'w-full rounded-lg border border-line-2 bg-input px-2.5 py-1.5 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/10'
+const labelClass = 'mb-1 block text-[10.5px] text-subtle'
+const chipClass = 'rounded-full border px-2 py-[3px] text-[10.5px] transition'
+const miniBtnClass =
+  'rounded border border-line-2 px-1.5 py-[1px] text-[10px] text-subtle transition hover:border-line-3 hover:text-ink'
 
-export function TradeForm({ watchlist, selected, rows, positions, onCreated, onImported }: Props) {
+export function TradeForm({
+  watchlist,
+  selected,
+  rows,
+  positions,
+  trades,
+  onCreated,
+  onImported,
+}: Props) {
   const [symbol, setSymbol] = useState(selected ?? '')
   const [side, setSide] = useState<Side>('buy')
   const [price, setPrice] = useState('')
@@ -36,18 +49,21 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
   const [qtyInput, setQtyInput] = useState('')
   const [tags, setTags] = useState<string[]>([])
   const [reason, setReason] = useState('')
-  const [emotion, setEmotion] = useState('冷静')
+  // 默认留空：想留空白就空白，不再偷偷记成「冷静」污染情绪归因
+  const [emotion, setEmotion] = useState('')
   const [plan, setPlan] = useState('')
   const [fee, setFee] = useState('0')
   const [stopLoss, setStopLoss] = useState('')
   // 自动预填的止损被用户改过之后就不再覆盖（stopAuto=false）
   const [stopAuto, setStopAuto] = useState(true)
   const [ma20, setMa20] = useState<number | null>(null)
+  const [low20, setLow20] = useState<number | null>(null)
   const [targetPrice, setTargetPrice] = useState('')
   const [tradeDate, setTradeDate] = useState(todayISO())
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [ok, setOk] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
   const latestClose = useMemo(
     () => rows.find((row) => row.symbol === symbol)?.close ?? null,
@@ -58,10 +74,22 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
     [positions, symbol],
   )
 
-  // 切换标的后，价格默认带出最新收盘价，省得手敲
+  // 台账里最近一笔填过东西的记录：优先同一只标的，其次是全账户最新一笔
+  const previous = useMemo(() => {
+    const filled = trades.filter(
+      (trade) =>
+        Boolean(trade.reason || trade.plan || trade.stop_loss || trade.target_price) ||
+        (trade.tags?.length ?? 0) > 0 ||
+        Boolean(trade.emotion),
+    )
+    if (!filled.length) return null
+    return filled.find((trade) => trade.symbol === symbol) ?? filled[0]
+  }, [trades, symbol])
+
+  // 点自选 / 换标的时跟着走：表单永远指向当前看的那只票
   useEffect(() => {
-    if (!symbol && selected) setSymbol(selected)
-  }, [selected, symbol])
+    if (selected) setSymbol(selected)
+  }, [selected])
 
   useEffect(() => {
     if (latestClose != null) setPrice(latestClose.toFixed(2))
@@ -71,26 +99,32 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
     localStorage.setItem(CAPITAL_KEY, String(capital))
   }, [capital])
 
-  // 拉一下这只票的 MA20，作为「用 MA20 当止损」的备选
+  // 拉一下这只票的 MA20 与 20 日低点，作为止损的两种结构选项
   useEffect(() => {
     setMa20(null)
+    setLow20(null)
     if (!symbol) return
     let alive = true
     api
       .bars(symbol, 40)
       .then((series) => {
         if (!alive) return
-        const last = series.bars[series.bars.length - 1]
+        const bars = series.bars
+        const last = bars[bars.length - 1]
         setMa20(last?.ma20 ?? null)
+        const lows = bars.slice(-20).map((bar) => bar.low).filter((value) => value != null)
+        setLow20(lows.length ? Math.min(...lows) : null)
       })
       .catch(() => {
-        if (alive) setMa20(null)
+        if (alive) {
+          setMa20(null)
+          setLow20(null)
+        }
       })
     return () => {
       alive = false
     }
   }, [symbol])
-
 
   const priceNum = Number(price) || 0
   const amountNum = Number(amountInput) || 0
@@ -151,6 +185,13 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
     if (cleaned === '') setAmountInput('')
   }
 
+  /** 买入按 100 股一手：敲完再对齐，边敲边改会把用户的数字抢走 */
+  function onQtyBlur() {
+    if (side !== 'buy' || qtyTyped == null || qtyTyped <= 0) return
+    const snapped = Math.floor(qtyTyped / 100) * 100
+    if (snapped !== qtyTyped) setQtyInput(snapped > 0 ? String(snapped) : '')
+  }
+
   function applyPct(nextPct: number) {
     if (side === 'buy') {
       setAmountInput(String(Math.round((capital * nextPct) / 100)))
@@ -179,6 +220,32 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
 
   function toggleTag(tag: string) {
     setTags((prev) => (prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]))
+  }
+
+  function useStop(value: number | null) {
+    if (!value) return
+    setStopAuto(false)
+    setStopLoss(value.toFixed(2))
+  }
+
+  /** 一键沿用上一笔的逻辑 / 止损 / 情绪，把重复劳动压成一次点击 */
+  function applyPrevious() {
+    if (!previous) return
+    setTags(previous.tags ?? [])
+    setReason(previous.reason ?? '')
+    setPlan(previous.plan ?? '')
+    if (previous.emotion) setEmotion(previous.emotion)
+    if (previous.stop_loss) {
+      setStopAuto(false)
+      setStopLoss(String(previous.stop_loss))
+    }
+    if (previous.target_price) setTargetPrice(String(previous.target_price))
+    setNotice(
+      `已沿用 ${previous.symbol} ${previous.trade_date} 的${
+        previous.stop_loss ? `逻辑与止损 ${previous.stop_loss.toFixed(2)}` : '逻辑'
+      }（价格与股数仍按当前标的算）`,
+    )
+    window.setTimeout(() => setNotice(null), 5000)
   }
 
   async function handleSubmit(event: React.FormEvent) {
@@ -218,7 +285,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
         target_price: side === 'buy' && targetNum > 0 ? Number(targetNum.toFixed(2)) : null,
         reason: reason.trim() || (tags.length ? tags.join('、') : null),
         plan: plan.trim() || null,
-        emotion,
+        // 没点情绪就留空（归因里会显示「未记情绪」），不硬塞一个「冷静」
+        emotion: emotion || null,
         tags,
       })
       onCreated(trade)
@@ -229,7 +297,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
       setStopLoss('')
       setStopAuto(true)
       setTargetPrice('')
-      setEmotion('冷静')
+      setEmotion('')
       setQtyInput('')
       setAmountInput('')
       window.setTimeout(() => setOk(null), 4000)
@@ -244,7 +312,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
     <Card>
       <CardHeader
         title="交易复盘记录"
-        subtitle="买入价 / 金额 / 逻辑归因，落库后可在复盘里被引用"
+        subtitle="手填为主：选标的带出价格，金额与股数互算，止损一键填"
         right={
           <div className="flex rounded-lg border border-line-2 bg-input p-0.5 text-[11px]">
             {(['buy', 'sell'] as Side[]).map((item) => (
@@ -267,10 +335,11 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
         }
       />
 
-      <form onSubmit={handleSubmit} className="space-y-3.5 px-5 py-4">
+      <form onSubmit={handleSubmit} className="space-y-2.5 px-4 py-3">
+        {/* 截图导入收成一条：默认不占地方，⌘V / 选图仍然随时可用 */}
         <ScreenshotImport onImported={onImported} />
 
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-2 gap-2.5">
           <div>
             <label className={labelClass} htmlFor="symbol">
               标的
@@ -309,7 +378,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-2 gap-2.5">
           <div>
             <label className={labelClass} htmlFor="date">
               成交日期
@@ -338,8 +407,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
         </div>
 
         {/* 金额 / 股数双向同步输入；滑块只是「快捷填金额」，不是唯一入口 */}
-        <div className="rounded-xl border border-line bg-soft p-3">
-          <div className="grid grid-cols-2 gap-2.5">
+        <div className="rounded-xl border border-line bg-soft px-2.5 py-2">
+          <div className="grid grid-cols-2 gap-2">
             <div>
               <label className={labelClass} htmlFor="amount">
                 {side === 'buy' ? '买入金额' : '卖出金额'}
@@ -350,7 +419,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
                   value={qtyTyped != null ? (quantity > 0 && priceNum > 0 ? String(amount) : '') : amountInput}
                   onChange={(event) => onAmountChange(event.target.value)}
                   inputMode="decimal"
-                  className={`${fieldClass} tnum pr-8`}
+                  className={`${fieldClass} tnum pr-7`}
                   placeholder="0"
                 />
                 <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-faint">
@@ -367,8 +436,9 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
                   id="qty"
                   value={qtyTyped != null ? qtyInput : qtyFromAmount > 0 ? String(qtyFromAmount) : ''}
                   onChange={(event) => onQtyChange(event.target.value)}
+                  onBlur={onQtyBlur}
                   inputMode="numeric"
-                  className={`${fieldClass} tnum pr-8`}
+                  className={`${fieldClass} tnum pr-7`}
                   placeholder="0"
                 />
                 <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-faint">
@@ -378,14 +448,14 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
             </div>
           </div>
 
-          <div className="mt-2 flex flex-wrap items-center gap-1">
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
             {side === 'buy'
               ? [10000, 20000, 50000].map((value) => (
                   <button
                     key={value}
                     type="button"
                     onClick={() => applyAmount(value)}
-                    className="rounded border border-line-2 px-1.5 py-0.5 text-[10px] text-subtle transition hover:border-line-3 hover:text-ink"
+                    className={miniBtnClass}
                   >
                     {value / 10000} 万
                   </button>
@@ -395,16 +465,12 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
                     key={value}
                     type="button"
                     onClick={() => applyPct(value)}
-                    className="rounded border border-line-2 px-1.5 py-0.5 text-[10px] text-subtle transition hover:border-line-3 hover:text-ink"
+                    className={miniBtnClass}
                   >
                     {value === 100 ? '全部' : '半仓'}
                   </button>
                 ))}
-            <button
-              type="button"
-              onClick={() => applyAmount()}
-              className="rounded border border-line-2 px-1.5 py-0.5 text-[10px] text-subtle transition hover:border-line-3 hover:text-ink"
-            >
+            <button type="button" onClick={() => applyAmount()} className={miniBtnClass}>
               {side === 'buy' ? '全仓' : '全部'}
             </button>
             <span className="ml-auto tnum text-[10.5px] text-faint">
@@ -412,10 +478,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
             </span>
           </div>
 
-          <div className="mt-2.5 flex items-center gap-2">
-            <span className="text-[10.5px] text-faint">
-              {side === 'buy' ? '占可用' : '占持仓'}
-            </span>
+          <div className="mt-1.5 flex items-center gap-2">
+            <span className="text-[10px] text-faint">{side === 'buy' ? '占可用' : '占持仓'}</span>
             <input
               type="range"
               min={0}
@@ -428,9 +492,9 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
             <span className="tnum w-9 text-right text-[11px] text-ink-2">{sliderPct}%</span>
           </div>
 
-          <div className="mt-2 flex items-center justify-between gap-3 border-t border-line pt-2.5">
+          <div className="mt-1.5 flex items-center justify-between gap-3 border-t border-line pt-1.5">
             {side === 'buy' ? (
-              <label className="flex flex-1 items-center gap-1.5 text-[11px] text-subtle">
+              <label className="flex flex-1 items-center gap-1.5 text-[10.5px] text-subtle">
                 可用资金
                 <input
                   value={capital}
@@ -440,20 +504,20 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
                 />
               </label>
             ) : (
-              <span className="text-[11px] text-subtle">
+              <span className="text-[10.5px] text-subtle">
                 持仓 <span className="tnum text-ink-2">{positionQty}</span> 股
                 {positionQty > 0 ? (
                   <span className="tnum text-faint"> · 市值 {fmtMoney(positionQty * priceNum)}</span>
                 ) : null}
               </span>
             )}
-            <span className="text-[11px] text-subtle">
+            <span className="text-[10.5px] text-subtle">
               合计 <span className="tnum text-ink">{fmtMoney(amount)}</span>
             </span>
           </div>
 
           {side === 'buy' && priceNum > 0 && amountNum > 0 && quantity === 0 ? (
-            <p className="mt-2 text-[10.5px] leading-relaxed text-warn">
+            <p className="mt-1.5 text-[10.5px] leading-relaxed text-warn">
               {fmtMoney(amountNum)} 买不满 1 手（100 股约 ¥
               {Math.round(priceNum * 100)}），请加大金额或改用别的标的。
             </p>
@@ -462,12 +526,12 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
 
         {/* 止损 / 目标：只对买入有意义，卖出单不显示 */}
         {side === 'buy' ? (
-          <div className="rounded-xl border border-line bg-soft p-3">
-            <div className="mb-1.5 flex items-baseline justify-between">
-              <span className="text-[11px] text-subtle">止损 / 目标（可选，用来算这笔的风险预算）</span>
+          <div className="rounded-xl border border-line bg-soft px-2.5 py-2">
+            <div className="mb-1 flex items-baseline justify-between">
+              <span className="text-[10.5px] text-subtle">止损 / 目标（可选，用来算这笔的风险预算）</span>
               <span className="text-[10px] text-faint">风险预算 {RISK_BUDGET_PCT}%</span>
             </div>
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className={labelClass} htmlFor="stopLoss">
                   止损价
@@ -490,23 +554,28 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
                       : '—'}
                   </span>
                 </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-faint">
-                  <span>{stopAuto ? `已按 −${AUTO_STOP_PCT}% 预填` : '已手改'}</span>
+                <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10px] text-faint">
+                  <span>{stopAuto ? `−${AUTO_STOP_PCT}%` : '手改'}</span>
                   {ma20 ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setStopAuto(false)
-                        setStopLoss(ma20.toFixed(2))
-                      }}
-                      className="rounded border border-line-2 px-1.5 py-[1px] text-subtle transition hover:border-rose-500/40 hover:text-ink-2"
-                    >
-                      用 MA20 {ma20.toFixed(2)}
+                    <button type="button" onClick={() => useStop(ma20)} className={miniBtnClass}>
+                      MA20 {ma20.toFixed(2)}
                     </button>
                   ) : null}
-                  {!stopNum ? (
-                    <span className="text-warn">留空 = 记为「未设止损」，之后只能看系统参考位</span>
+                  {low20 ? (
+                    <button type="button" onClick={() => useStop(low20)} className={miniBtnClass}>
+                      20 日低点 {low20.toFixed(2)}
+                    </button>
                   ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStopAuto(false)
+                      setStopLoss('')
+                    }}
+                    className={miniBtnClass}
+                  >
+                    清空
+                  </button>
                 </div>
               </div>
               <div>
@@ -531,7 +600,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
               </div>
             </div>
 
-            <div className="mt-2 grid grid-cols-3 gap-2 border-t border-line pt-2">
+            <div className="mt-1.5 grid grid-cols-3 gap-2 border-t border-line pt-1.5">
               <div>
                 <div className="text-[10px] text-faint">潜在亏损</div>
                 <div className={`tnum text-[12px] ${riskAmount > 0 ? 'text-up' : 'text-faint'}`}>
@@ -563,27 +632,46 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
               </div>
             </div>
 
-            {stopAbovePrice || targetBelowPrice || riskOverBudget ? (
-              <p className="mt-1.5 text-[10.5px] leading-relaxed text-warn">
+            {stopAbovePrice || targetBelowPrice || riskOverBudget || !stopNum ? (
+              <p className="mt-1 text-[10px] leading-relaxed text-warn">
                 {stopAbovePrice
                   ? '止损价不低于买入价，先改对方向才能算风险。'
                   : targetBelowPrice
                     ? '目标价不高于买入价，先改对方向才能算盈亏比。'
-                    : `这笔最大亏损约占可用资金 ${riskPct.toFixed(2)}%，超过 ${RISK_BUDGET_PCT}% 的风险预算，建议减小仓位或收紧止损。`}
+                    : riskOverBudget
+                      ? `这笔最大亏损约占可用资金 ${riskPct.toFixed(2)}%，超过 ${RISK_BUDGET_PCT}% 的风险预算，建议减小仓位或收紧止损。`
+                      : '止损留空 = 记为「未设止损」，之后只能看系统参考位。'}
               </p>
             ) : null}
           </div>
         ) : null}
 
         <div>
-          <label className={labelClass}>买入逻辑归因</label>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="mb-1 flex items-center justify-between">
+            <label className={`${labelClass} mb-0`}>买入逻辑归因（可留空）</label>
+            <button
+              type="button"
+              onClick={applyPrevious}
+              disabled={!previous}
+              title={
+                previous
+                  ? `沿用 ${previous.symbol} ${previous.trade_date} 的${
+                      previous.tags?.length ? `标签「${previous.tags.join('、')}」` : '记录'
+                    }${previous.stop_loss ? `、止损 ${previous.stop_loss}` : ''}`
+                  : '台账里还没有可沿用的记录'
+              }
+              className="rounded border border-line-2 px-1.5 py-[1px] text-[10px] text-subtle transition hover:border-line-3 hover:text-ink disabled:opacity-40"
+            >
+              沿用上一笔
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-1">
             {REASON_PRESETS.map((preset) => (
               <button
                 key={preset}
                 type="button"
                 onClick={() => toggleTag(preset)}
-                className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
+                className={`${chipClass} ${
                   tags.includes(preset)
                     ? 'border-rose-500/40 bg-up-soft text-up'
                     : 'border-line-2 text-muted hover:border-line-3 hover:text-ink'
@@ -597,7 +685,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
 
         <div>
           <label className={labelClass} htmlFor="reason">
-            逻辑说明 / 交代给自己
+            逻辑说明 / 交代给自己（可留空）
           </label>
           <textarea
             id="reason"
@@ -609,19 +697,17 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-2 gap-2.5">
           <div>
-            <label className={labelClass}>当时情绪</label>
-            <div className="flex flex-wrap gap-1">
+            <label className={`${labelClass} mb-1`}>当时情绪（可留空）</label>
+            <div className="flex flex-wrap gap-0.5">
               {EMOTIONS.map((item) => (
                 <button
                   key={item}
                   type="button"
-                  onClick={() => setEmotion(item)}
-                  className={`rounded px-1.5 py-0.5 text-[11px] transition ${
-                    emotion === item
-                      ? 'bg-warn/15 text-warn'
-                      : 'text-subtle hover:text-ink-2'
+                  onClick={() => setEmotion((prev) => (prev === item ? '' : item))}
+                  className={`rounded px-1.5 py-[2px] text-[10.5px] transition ${
+                    emotion === item ? 'bg-warn/15 text-warn' : 'text-subtle hover:text-ink-2'
                   }`}
                 >
                   {item}
@@ -643,13 +729,18 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
           </div>
         </div>
 
+        {notice ? (
+          <div className="rounded-lg border border-line-2 bg-soft px-2.5 py-1.5 text-[10.5px] text-ink-2">
+            {notice}
+          </div>
+        ) : null}
         {error ? (
-          <div className="rounded-lg border border-rose-500/30 bg-up-soft px-3 py-2 text-[11.5px] text-up">
+          <div className="rounded-lg border border-rose-500/30 bg-up-soft px-2.5 py-1.5 text-[11.5px] text-up">
             {error}
           </div>
         ) : null}
         {ok ? (
-          <div className="rounded-lg border border-emerald-500/30 bg-down-soft px-3 py-2 text-[11.5px] text-down">
+          <div className="rounded-lg border border-emerald-500/30 bg-down-soft px-2.5 py-1.5 text-[11.5px] text-down">
             {ok}
           </div>
         ) : null}

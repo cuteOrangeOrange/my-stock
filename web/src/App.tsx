@@ -462,6 +462,7 @@ export default function App() {
               selected={selected}
               rows={rows}
               positions={stats?.positions ?? []}
+              trades={trades}
               onCreated={handleCreated}
               onImported={handleImported}
             />

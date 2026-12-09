@@ -67,6 +67,9 @@ export function ScreenshotImport({ onImported }: Props) {
   const [error, setError] = useState<string | null>(null)
   const [ok, setOk] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
+  // 默认收起：手动录单才是主路径，截图只是「有就顺手用」的旁路。
+  // 收起时粘贴监听与隐藏的 file input 仍然挂着，⌘V / 拖拽随时可用，一识别就自动展开。
+  const [open, setOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
 
@@ -81,6 +84,7 @@ export function ScreenshotImport({ onImported }: Props) {
       setError(`图片 ${(file.size / 1024 / 1024).toFixed(1)}MB，超过 8MB 上限`)
       return
     }
+    setOpen(true)
     setParsing(true)
     setParsed(null)
     try {
@@ -124,6 +128,7 @@ export function ScreenshotImport({ onImported }: Props) {
 
   /** 有些环境（如只读剪贴板、拖拽被拦）用按钮显式读一次剪贴板 */
   async function pasteFromClipboard() {
+    setOpen(true)
     setError(null)
     setOk(null)
     const board = navigator.clipboard as
@@ -190,26 +195,48 @@ export function ScreenshotImport({ onImported }: Props) {
   return (
     <div
       ref={boxRef}
-      className="mb-3 rounded-xl border border-dashed border-line-2 bg-input/60 p-3"
+      className={`rounded-xl border border-dashed border-line-2 bg-input/40 ${
+        open ? 'p-3' : 'px-2.5 py-1.5'
+      }`}
     >
       <div className="flex items-center gap-2">
-        <span className="text-[11.5px] font-medium text-ink-2">交割单截图</span>
-        <span className="text-[10.5px] text-faint">页面任意位置按 ⌘/Ctrl+V 粘贴</span>
+        <span className={`text-[11px] ${open ? 'font-medium text-ink-2' : 'text-subtle'}`}>
+          交割单截图
+        </span>
+        {open ? (
+          <span className="text-[10px] text-faint">页面任意位置按 ⌘/Ctrl+V 粘贴 · 已入库的默认跳过</span>
+        ) : (
+          <span className="text-[10px] text-faint">粘贴即识别（旁路，不影响下面手填）</span>
+        )}
         <div className="ml-auto flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => void pasteFromClipboard()}
-            disabled={parsing}
-            className="rounded-md border border-rose-500/40 bg-up-soft px-2 py-1 text-[11px] text-up transition hover:border-rose-500/70 disabled:opacity-50"
-          >
-            粘贴
-          </button>
+          {open ? (
+            <button
+              type="button"
+              onClick={() => void pasteFromClipboard()}
+              disabled={parsing}
+              className="rounded-md border border-rose-500/40 bg-up-soft px-2 py-1 text-[11px] text-up transition hover:border-rose-500/70 disabled:opacity-50"
+            >
+              粘贴
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => fileRef.current?.click()}
-            className="rounded-md border border-line-2 bg-panel px-2 py-1 text-[11px] text-ink-2 transition hover:border-rose-500/40 hover:text-ink"
+            className={`rounded-md border border-line-2 bg-panel text-[11px] text-ink-2 transition hover:border-rose-500/40 hover:text-ink ${
+              open ? 'px-2 py-1' : 'px-1.5 py-0.5'
+            }`}
           >
             {parsing ? '识别中…' : '选择图片'}
+          </button>
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+            className={`rounded-md border border-line-2 text-[10.5px] text-subtle transition hover:border-line-3 hover:text-ink ${
+              open ? 'px-2 py-1' : 'px-1.5 py-0.5'
+            }`}
+          >
+            {open ? '收起' : '展开'}
           </button>
         </div>
       </div>
@@ -226,7 +253,7 @@ export function ScreenshotImport({ onImported }: Props) {
         }}
       />
 
-      {!parsed ? (
+      {open && !parsed ? (
         <div
           onDragOver={(event) => {
             event.preventDefault()
@@ -257,7 +284,7 @@ export function ScreenshotImport({ onImported }: Props) {
       {error ? <div className="mt-2 rounded-md bg-down-soft px-2 py-1.5 text-[11px] text-down">{error}</div> : null}
       {ok ? <div className="mt-2 rounded-md bg-up-soft px-2 py-1.5 text-[11px] text-up">{ok}</div> : null}
 
-      {parsed ? (
+      {open && parsed ? (
         <div className="mt-2.5">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px]">
             <span className="font-medium text-ink">
