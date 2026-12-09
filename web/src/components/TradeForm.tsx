@@ -19,6 +19,8 @@ const EMOTIONS = ['冷静', '犹豫', '急躁', '贪婪', '恐惧']
 const CAPITAL_KEY = 'my-stock:capital'
 /** 单笔风险预算上限（占可用资金）：超过就标红，提醒仓位太重 */
 const RISK_BUDGET_PCT = 2
+/** 买入时自动预填的止损幅度（%）：漏填止损是纪律归因里最大的噪声源 */
+const AUTO_STOP_PCT = 6
 
 const fieldClass =
   'w-full rounded-lg border border-line-2 bg-input px-2.5 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/10'
@@ -38,6 +40,9 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
   const [plan, setPlan] = useState('')
   const [fee, setFee] = useState('0')
   const [stopLoss, setStopLoss] = useState('')
+  // 自动预填的止损被用户改过之后就不再覆盖（stopAuto=false）
+  const [stopAuto, setStopAuto] = useState(true)
+  const [ma20, setMa20] = useState<number | null>(null)
   const [targetPrice, setTargetPrice] = useState('')
   const [tradeDate, setTradeDate] = useState(todayISO())
   const [submitting, setSubmitting] = useState(false)
@@ -65,6 +70,27 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
   useEffect(() => {
     localStorage.setItem(CAPITAL_KEY, String(capital))
   }, [capital])
+
+  // 拉一下这只票的 MA20，作为「用 MA20 当止损」的备选
+  useEffect(() => {
+    setMa20(null)
+    if (!symbol) return
+    let alive = true
+    api
+      .bars(symbol, 40)
+      .then((series) => {
+        if (!alive) return
+        const last = series.bars[series.bars.length - 1]
+        setMa20(last?.ma20 ?? null)
+      })
+      .catch(() => {
+        if (alive) setMa20(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [symbol])
+
 
   const priceNum = Number(price) || 0
   const amountNum = Number(amountInput) || 0
@@ -97,6 +123,16 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
   const stopAbovePrice = stopNum > 0 && priceNum > 0 && stopNum >= priceNum
   const targetBelowPrice = targetNum > 0 && priceNum > 0 && targetNum <= priceNum
   const riskOverBudget = riskPct > RISK_BUDGET_PCT
+
+  // 买入价变化 → 自动预填 −6% 止损（只在用户手改过之前生效）
+  useEffect(() => {
+    if (side !== 'buy' || !stopAuto) return
+    if (!(priceNum > 0)) {
+      setStopLoss('')
+      return
+    }
+    setStopLoss((priceNum * (1 - AUTO_STOP_PCT / 100)).toFixed(2))
+  }, [priceNum, side, stopAuto])
 
   // 滑块的百分比只是金额的另一种表达，拖动仍然可用，但不是唯一入口
   const capacity = side === 'buy' ? capital : positionQty * priceNum
@@ -191,6 +227,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
       setReason('')
       setPlan('')
       setStopLoss('')
+      setStopAuto(true)
       setTargetPrice('')
       setEmotion('冷静')
       setQtyInput('')
@@ -439,7 +476,10 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
                   <input
                     id="stopLoss"
                     value={stopLoss}
-                    onChange={(event) => setStopLoss(event.target.value.replace(/[^\d.]/g, ''))}
+                    onChange={(event) => {
+                      setStopAuto(false)
+                      setStopLoss(event.target.value.replace(/[^\d.]/g, ''))
+                    }}
                     inputMode="decimal"
                     className={`${fieldClass} tnum pr-14`}
                     placeholder="跌破就止损"
@@ -449,6 +489,24 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
                       ? `−${((riskPerShare / priceNum) * 100).toFixed(1)}%`
                       : '—'}
                   </span>
+                </div>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-faint">
+                  <span>{stopAuto ? `已按 −${AUTO_STOP_PCT}% 预填` : '已手改'}</span>
+                  {ma20 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStopAuto(false)
+                        setStopLoss(ma20.toFixed(2))
+                      }}
+                      className="rounded border border-line-2 px-1.5 py-[1px] text-subtle transition hover:border-rose-500/40 hover:text-ink-2"
+                    >
+                      用 MA20 {ma20.toFixed(2)}
+                    </button>
+                  ) : null}
+                  {!stopNum ? (
+                    <span className="text-warn">留空 = 记为「未设止损」，之后只能看系统参考位</span>
+                  ) : null}
                 </div>
               </div>
               <div>

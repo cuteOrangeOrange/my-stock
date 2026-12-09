@@ -421,6 +421,26 @@ export interface DiagnosePosition {
   win_rate: number | null
   stop_loss: number | null
   stop_loss_date: string | null
+  /** manual = 我自己填过止损；none = 未设止损（不会拿系统参考位冒充） */
+  stop_source: 'manual' | 'none'
+  /** 未设止损时的结构参照（MA20 / 20 日低点），只读，不落库 */
+  reference_stop: {
+    price: number
+    label: string
+    from_close_pct: number | null
+    below_close: boolean
+  } | null
+  /** 浮盈 ≥ 3% 时给出的退出线上移建议 */
+  protect: {
+    active: boolean
+    threshold: number
+    unrealized_pct?: number | null
+    suggest_price?: number | null
+    basis?: string | null
+    breakeven?: number | null
+    ma10?: number | null
+    note?: string
+  }
   stop_from_close_pct: number | null
   stop_from_cost_pct: number | null
   target_price: number | null

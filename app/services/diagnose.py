@@ -55,7 +55,11 @@ MIN_BARS = 20               # 少于 20 根连 MA20 都没有，直接判数据�
 FALLBACK_MODEL = "fallback(rule-based)"
 
 # 均线窗口：短 / 中 / 长（半年线、年线）
-MA_WINDOWS = (5, 20, 60, 120, 250)
+# MA10 是「浮盈保护位」的常用上移目标，所以单独算一条
+MA_WINDOWS = (5, 10, 20, 60, 120, 250)
+
+#: 浮盈超过这个百分比，就提示把退出线上移（保本 / MA10）
+PROTECT_THRESHOLD = 3.0
 
 
 class InsufficientData(RuntimeError):
@@ -139,6 +143,12 @@ SYSTEM_PROMPT = """你是一名严谨的 A 股技术面分析师，为会自己�
 - `cost_comment`：现价相对我的成本在什么位置（浮盈/浮亏多少、处在区间什么分位），以及这个位置在结构上意味着什么；
 - `stop_note`：把数据里给的止损价、目标价与上面的支撑压力逐一对照——是否已经被跌破、是否贴在支撑上（一点缓冲都没有）、离成本多远。没填止损就直说"当时没设止损"；
 - `advice`：1~3 条条件式动作，每条都要带触发价和依据（例如"若日线收盘跌破止损 11.90 且量比 > 1.5，原突破逻辑失效"）。没有持仓就把 advice 写成后续观察条件，不给建仓建议。
+两条额外要求：
+- **止损要标来源**：数据里写 `[预设止损]` 的，才能说"你的止损 X"；写 `[未设止损]` 的，必须明说"这笔当时没设止损"，
+  并把「系统参考位」表述为结构参照（例如"MA20 9.83 是下方最近的结构参照，不是你设的止损"），不要混为一谈；
+- **浮盈保护**：如果给了「浮盈保护」这一行（浮盈 ≥ 3%），必须在 `advice` 里给一条把止损/退出线上移到该价位
+  （成本价或 MA10）的建议，并说明触发条件（例如"收盘跌破 12.05 就止盈离场，保住这段浮盈"）。
+
 没有给持仓数据时，`position_view` 全部留空字符串/空数组。
 
 JSON 结构：
@@ -247,11 +257,13 @@ def build_metrics(bars: list[dict[str, Any]]) -> dict[str, Any]:
         "low": latest.get("low"),
         "pct_change": latest.get("pct_change"),
         "ma5": ma[5],
+        "ma10": ma[10],
         "ma20": ma[20],
         "ma60": ma[60],
         "ma120": ma[120],
         "ma250": ma[250],
         "above_ma5": bool(close and ma[5] and close > ma[5]),
+        "above_ma10": bool(close and ma[10] and close > ma[10]),
         "above_ma20": bool(close and ma[20] and close > ma[20]),
         "above_ma60": bool(close and ma[60] and close > ma[60]),
         "above_ma120": bool(close and ma[120] and close > ma[120]),
@@ -312,9 +324,10 @@ def render_metrics_text(metrics: dict[str, Any], name: str | None) -> str:
         f"换手率 {num(metrics['turnover'], '%')}，振幅 {num(metrics['amplitude_ma20'], '%')}（近 20 日均值）",
         "",
         "【均线】",
-        f"MA5 {num(metrics['ma5'])} / MA20 {num(metrics['ma20'])} / MA60 {num(metrics['ma60'])} / "
+        f"MA5 {num(metrics['ma5'])} / MA10 {num(metrics['ma10'])} / MA20 {num(metrics['ma20'])} / MA60 {num(metrics['ma60'])} / "
         f"MA120 {num(metrics['ma120'])} / MA250 {num(metrics['ma250'])}",
         f"收盘站上 MA5: {'是' if metrics['above_ma5'] else '否'}，"
+        f"站上 MA10: {'是' if metrics['above_ma10'] else '否'}，"
         f"站上 MA20: {'是' if metrics['above_ma20'] else '否'}，"
         f"站上 MA60: {'是' if metrics['above_ma60'] else '否'}，"
         f"站上 MA120: {'是' if metrics['above_ma120'] else '否'}，"
@@ -404,12 +417,84 @@ def _trade_brief(trade: dict[str, Any], pnl: float | None = None) -> dict[str, A
     }
 
 
+def _reference_stop(metrics: dict[str, Any], close: float | None) -> dict[str, Any] | None:
+    """没设止损时给一个「系统参考位」：MA20 与 20 日低点里离现价最近的那个。
+
+    只作结构参照，绝不写进 `stop_loss` —— 历史成交的「未设止损」是真实状态，
+    补一个数字进去会污染「有纪律 / 无纪律」的归因统计。
+    """
+    if not close:
+        return None
+    candidates: list[tuple[str, float]] = []
+    for label, value in (("MA20", metrics.get("ma20")), ("20 日低点", metrics.get("low_20"))):
+        if value:
+            candidates.append((label, float(value)))
+    if not candidates:
+        return None
+    below = [item for item in candidates if item[1] < float(close)]
+    label, price = max(below or candidates, key=lambda item: item[1])
+    return {
+        "price": round(price, 3),
+        "label": label,
+        "from_close_pct": round((price / float(close) - 1) * 100, 2),
+        "below_close": price < float(close),
+    }
+
+
+def _protect_plan(position: dict[str, Any], metrics: dict[str, Any]) -> dict[str, Any]:
+    """浮盈保护：赚了 3% 以上还让利润裸奔，等于把纪律交给运气。
+
+    给出一个可执行的「退出线上移」目标：成本价（保本）与 MA10 里更高的那个。
+    只提建议，不动任何已存数据。
+    """
+    pct = position.get("unrealized_pct")
+    plan: dict[str, Any] = {
+        "active": False,
+        "threshold": PROTECT_THRESHOLD,
+        "unrealized_pct": pct,
+        "suggest_price": None,
+        "basis": None,
+        "breakeven": position.get("avg_cost"),
+        "ma10": metrics.get("ma10"),
+        "note": "",
+    }
+    if not position.get("has_position") or pct is None:
+        return plan
+    if pct < PROTECT_THRESHOLD:
+        plan["note"] = f"浮盈 {pct:+.2f}%，未达到 {PROTECT_THRESHOLD:.0f}% 的保护阈值。"
+        return plan
+
+    cost = position.get("avg_cost")
+    candidates: list[tuple[str, float]] = []
+    if cost:
+        candidates.append(("成本价", float(cost)))
+    if metrics.get("ma10"):
+        candidates.append(("MA10", float(metrics["ma10"])))
+    if not candidates:
+        return plan
+
+    basis, price = max(candidates, key=lambda item: item[1])
+    plan.update(
+        active=True,
+        suggest_price=round(price, 3),
+        basis=basis,
+        note=(
+            f"浮盈 {pct:+.2f}% 已超过 {PROTECT_THRESHOLD:.0f}%，"
+            f"建议把退出线上移到 {price:.2f}（{basis}"
+            + (f"，高于成本 {cost:.3f}" if basis == "MA10" and cost else "")
+            + "）"
+        ),
+    )
+    return plan
+
+
 def build_position(
     conn: sqlite3.Connection,
     symbol: str,
     *,
     close: float | None,
     trade_date: str,
+    metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把这只票在账本里的状态整理成结构化上下文（同时给模型和前端复用）。
 
@@ -440,6 +525,9 @@ def build_position(
         "win_rate": None,
         "stop_loss": None,
         "stop_loss_date": None,
+        "stop_source": "none",          # manual = 我自己填过；none = 未设止损
+        "reference_stop": None,         # 未设止损时的系统参考位（只读，不落库）
+        "protect": {"active": False, "threshold": PROTECT_THRESHOLD},
         "stop_from_close_pct": None,
         "stop_from_cost_pct": None,
         "target_price": None,
@@ -458,6 +546,9 @@ def build_position(
 
     if not trades:
         position["context_hash"] = "no-trades"
+        if metrics:
+            position["reference_stop"] = _reference_stop(metrics, close)
+            position["protect"] = _protect_plan(position, metrics)
         return position
 
     closed, open_lots = fifo_segments(trades)
@@ -513,6 +604,11 @@ def build_position(
             position["target_from_close_pct"] = round((position["target_price"] / close - 1) * 100, 2)
     if position["stop_loss"] and position["avg_cost"]:
         position["stop_from_cost_pct"] = round(position["stop_loss"] / position["avg_cost"] * 100 - 100, 2)
+
+    position["stop_source"] = "manual" if position["stop_loss"] else "none"
+    if metrics:
+        position["reference_stop"] = _reference_stop(metrics, close)
+        position["protect"] = _protect_plan(position, metrics)
 
     buys = [trade for trade in trades if trade["side"] == "buy"]
     sells = [trade for trade in trades if trade["side"] == "sell"]
@@ -577,12 +673,21 @@ def render_position_text(position: dict[str, Any]) -> str:
         if position.get("stop_from_cost_pct") is not None:
             extra.append(f"距成本 {_pct_text(position['stop_from_cost_pct'])}")
         lines.append(
-            f"止损价：{position['stop_loss']:.2f}（{position['stop_loss_date']} 填写"
+            f"止损价：[预设止损] {position['stop_loss']:.2f}"
+            f"（{position['stop_loss_date']} 我自己填的"
             + ("，" + "，".join(extra) if extra else "")
             + "）"
         )
     else:
-        lines.append("止损价：未填写（当时没设止损）")
+        reference = position.get("reference_stop")
+        if reference:
+            lines.append(
+                f"止损价：[未设止损] 我自己没填；系统参考位 {reference['label']} "
+                f"{reference['price']:.2f}（距现价 {_pct_text(reference['from_close_pct'])}）"
+                "—— 这只是结构参照，**不是**我设的止损，别把它当成我的纪律线。"
+            )
+        else:
+            lines.append("止损价：[未设止损] 我自己没填，也找不到可用的结构参考位。")
 
     if position.get("target_price"):
         lines.append(
@@ -591,6 +696,15 @@ def render_position_text(position: dict[str, Any]) -> str:
         )
     else:
         lines.append("目标价：未填写")
+
+    protect = position.get("protect") or {}
+    if protect.get("active"):
+        lines.append(
+            f"浮盈保护：{protect['note']}；上移后这笔仓位至少不会亏"
+            f"（成本 {protect['breakeven']:.3f}）。"
+        )
+    elif protect.get("note"):
+        lines.append(f"浮盈保护：{protect['note']}")
 
     context_bits = []
     if position.get("reason"):
@@ -709,13 +823,20 @@ def build_position_view(
     )
 
     if not stop:
-        stop_note = "这笔仓位当时没填止损价，结构上最低的参照是" + (
-            f"{nearest[0]} {float(nearest[1]):.2f}" if nearest else "无（下方没有明确支撑）"
-        ) + "。"
-        advice = [
-            f"若收盘跌破{(nearest[0] + ' ' + format(float(nearest[1]), '.2f')) if nearest else '区间低点'}，"
-            "当前持仓就失去结构参照，届时按规则结论该减仓或离场。"
-        ]
+        reference = position.get("reference_stop") or {}
+        if reference:
+            stop_note = (
+                f"[未设止损] 这笔仓位当时没填止损价；系统参考位 {reference['label']} "
+                f"{float(reference['price']):.2f}（距现价 {_pct_text(reference.get('from_close_pct'))}）"
+                "只作结构参照，不是我的纪律线。"
+            )
+            advice = [
+                f"若收盘跌破 {float(reference['price']):.2f}（{reference['label']}），"
+                "当前持仓就失去结构参照，届时该减仓或离场。"
+            ]
+        else:
+            stop_note = "[未设止损] 这笔仓位当时没填止损价，下方也没有明确的均线或区间低点可参照。"
+            advice = ["未设止损且无可参照支撑，先按仓位上限管理风险，别加仓摊薄。"]
     else:
         if nearest and float(nearest[1]) < float(stop):
             buffer_pct = round((float(stop) / float(nearest[1]) - 1) * 100, 2)
@@ -735,6 +856,15 @@ def build_position_view(
             f"若日线收盘跌破 {float(stop):.2f}（你的止损），视为原买入逻辑失效。"
             + (f"目标 {float(target):.2f} 未到时先按止损纪律执行。" if target else "")
         ]
+
+    protect = position.get("protect") or {}
+    if protect.get("active") and protect.get("suggest_price"):
+        advice.insert(
+            0,
+            f"浮盈 {_pct_text(protect.get('unrealized_pct'))} 已超过 {PROTECT_THRESHOLD:.0f}%："
+            f"把退出线上移到 {float(protect['suggest_price']):.2f}（{protect['basis']}），"
+            "收盘跌破就走，别把这段浮盈还回去。",
+        )
 
     if target and close:
         advice.append(
@@ -757,7 +887,7 @@ def build_fallback(
 
     ma120, ma250 = metrics.get("ma120"), metrics.get("ma250")
     pairs = (
-        ("MA5", ma5), ("MA20", ma20), ("MA60", ma60),
+        ("MA5", ma5), ("MA10", metrics.get("ma10")), ("MA20", ma20), ("MA60", ma60),
         ("MA120", ma120), ("MA250", ma250),
     )
     above = [name for name, value in pairs if close and value and close > value]
@@ -935,7 +1065,9 @@ def diagnose(
     metrics["name"] = name
 
     trade_date = metrics["trade_date"]
-    position = build_position(conn, symbol, close=metrics["close"], trade_date=trade_date)
+    position = build_position(
+        conn, symbol, close=metrics["close"], trade_date=trade_date, metrics=metrics
+    )
 
     # 模型链上每个模型的缓存都查一遍：混元算过就用混元那行，混元不可用
     # 落到 DeepSeek 时用 DeepSeek 那行，互不覆盖（缓存键含 model）。

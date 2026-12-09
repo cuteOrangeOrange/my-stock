@@ -769,7 +769,7 @@ def test_analyze_passes_my_position_into_prompt(long_client, monkeypatch):
     prompt = calls[0]
     assert "【我的持仓与买卖记录】" in prompt
     assert "100 股" in prompt and "成本 100.000" in prompt
-    assert "止损价：95.00" in prompt and "目标价：115.00" in prompt
+    assert "止损价：[预设止损] 95.00" in prompt and "目标价：115.00" in prompt
     assert "缺口回补后追入" in prompt and "跌破 95 走" in prompt
 
     position = body["position"]
@@ -783,6 +783,40 @@ def test_analyze_passes_my_position_into_prompt(long_client, monkeypatch):
     # 模型返回的 position_view 要原样透给前端
     assert body["result"]["position_view"]["verdict"] == "逻辑仍成立"
     assert body["result"]["position_view"]["advice"]
+
+
+def test_analyze_marks_unset_stop_and_protects_profit(long_client, monkeypatch):
+    """没填止损要显式标 [未设止损]+系统参考位；浮盈过 3% 要给保本/MA10 提示。"""
+    calls: list[str] = []
+
+    def fake_llm(messages, settings):
+        calls.append(messages[-1]["content"])
+        return DIAGNOSIS_JSON
+
+    monkeypatch.setattr(diagnose, "call_llm_with_provider",
+                        lambda messages, settings: (fake_llm(messages, settings), _provider()))
+
+    # 40 根日线收在 109.7 附近，100 买入即约 +10% 浮盈，且没填止损
+    _post_trade(
+        long_client, trade_date="2024-03-02", price=100.0, quantity=100, fee=0.0,
+        tags=["试探仓"], emotion="冷静",
+    )
+    body = long_client.get("/api/analyze/600519").json()
+    position = body["position"]
+
+    assert position["stop_loss"] is None
+    assert position["stop_source"] == "none"
+    assert position["reference_stop"]["label"] in {"MA20", "20 日低点"}
+    assert position["reference_stop"]["price"] > 0
+    # 浮盈 ≥ 3%：必须给出上移目标（成本价或 MA10 里更高的那个）
+    assert position["protect"]["active"] is True
+    assert position["protect"]["suggest_price"] >= position["avg_cost"]
+    assert position["protect"]["basis"] in {"成本价", "MA10"}
+
+    prompt = calls[0]
+    assert "[未设止损]" in prompt
+    assert "系统参考位" in prompt
+    assert "浮盈保护" in prompt
 
 
 def test_analyze_cache_keyed_on_position(long_client, monkeypatch):

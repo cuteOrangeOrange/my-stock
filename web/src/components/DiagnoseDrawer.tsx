@@ -225,16 +225,36 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
                             </span>
                           </div>
                         </div>
-                        <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-muted">
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-muted">
                           {position.stop_loss ? (
-                            <span>
-                              止损 <span className="tnum text-ink-2">{fmtPrice(position.stop_loss)}</span>
+                            <span className="flex items-center gap-1">
+                              <span className="rounded border border-up/40 bg-up-soft px-1 text-[9px] text-up">
+                                预设止损
+                              </span>
+                              <span className="tnum text-ink-2">{fmtPrice(position.stop_loss)}</span>
                               <span className="text-faint">
                                 （距现价 {fmtPct(position.stop_from_close_pct)}）
                               </span>
                             </span>
                           ) : (
-                            <span className="text-faint">未设止损</span>
+                            <span className="flex items-center gap-1">
+                              <span className="rounded border border-warn/40 bg-warn/10 px-1 text-[9px] text-warn">
+                                未设止损
+                              </span>
+                              {position.reference_stop ? (
+                                <span className="text-subtle">
+                                  系统参考 {position.reference_stop.label}{' '}
+                                  <span className="tnum text-ink-2">
+                                    {fmtPrice(position.reference_stop.price)}
+                                  </span>
+                                  <span className="text-faint">
+                                    （{fmtPct(position.reference_stop.from_close_pct)}，仅参照）
+                                  </span>
+                                </span>
+                              ) : (
+                                <span className="text-faint">无可参照支撑</span>
+                              )}
+                            </span>
                           )}
                           {position.target_price ? (
                             <span>
@@ -264,6 +284,16 @@ export function DiagnoseDrawer({ symbol, name, onClose }: Props) {
                         </span>
                       </div>
                     )}
+                    {position.protect?.active && position.protect.suggest_price ? (
+                      <div className="mt-1.5 rounded-lg border border-warn/30 bg-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
+                        浮盈 {fmtPct(position.protect.unrealized_pct)} 已超{' '}
+                        {position.protect.threshold}%：建议把退出线上移到{' '}
+                        <span className="tnum font-medium">
+                          {fmtPrice(position.protect.suggest_price)}
+                        </span>
+                        （{position.protect.basis}），收盘跌破就走。
+                      </div>
+                    ) : null}
                     {position.reason ? (
                       <div className="mt-1.5 border-t border-line pt-1.5 text-[10.5px] leading-relaxed text-subtle">
                         当时逻辑：{position.reason}
