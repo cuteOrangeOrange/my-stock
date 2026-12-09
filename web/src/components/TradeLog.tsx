@@ -209,6 +209,28 @@ export function TradeLog({
                             {trade.reason}
                           </p>
                         ) : null}
+                        {trade.stop_loss != null || trade.target_price != null ? (
+                          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10.5px] text-info">
+                            {trade.stop_loss != null ? (
+                              <span className="tnum">
+                                止损 {fmtPrice(trade.stop_loss)}
+                                <span className="text-faint">
+                                  {' '}
+                                  ({(((trade.stop_loss - trade.price) / trade.price) * 100).toFixed(1)}%)
+                                </span>
+                              </span>
+                            ) : null}
+                            {trade.target_price != null ? (
+                              <span className="tnum">
+                                目标 {fmtPrice(trade.target_price)}
+                                <span className="text-faint">
+                                  {' '}
+                                  (+{(((trade.target_price - trade.price) / trade.price) * 100).toFixed(1)}%)
+                                </span>
+                              </span>
+                            ) : null}
+                          </p>
+                        ) : null}
                         {trade.plan ? (
                           <p className="mt-0.5 text-[10.5px] text-info">计划：{trade.plan}</p>
                         ) : null}

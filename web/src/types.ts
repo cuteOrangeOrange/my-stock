@@ -122,6 +122,10 @@ export interface Trade {
   quantity: number
   fee: number
   amount: number
+  /** 计划止损价（买入时填，老数据为 null） */
+  stop_loss: number | null
+  /** 计划目标价 */
+  target_price: number | null
   reason: string | null
   plan: string | null
   emotion: string | null
@@ -140,6 +144,8 @@ export interface TradeCreate {
   price: number
   quantity: number
   fee?: number
+  stop_loss?: number | null
+  target_price?: number | null
   reason?: string | null
   plan?: string | null
   emotion?: string | null

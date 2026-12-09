@@ -198,6 +198,73 @@ def test_fifo_stats(client):
     assert stats["closed_trades"][0]["pnl_pct"] == pytest.approx(21.31, abs=0.01)
 
 
+def test_trade_keeps_stop_loss_and_target(client):
+    """止损价 / 目标价随买入一起落库，老数据这两列是 NULL。"""
+    created = _post_trade(client, stop_loss=95.0, target_price=120.0).json()
+    assert created["stop_loss"] == 95.0
+    assert created["target_price"] == 120.0
+
+    detail = client.get(f"/api/trades/{created['id']}").json()
+    assert detail["stop_loss"] == 95.0
+    assert detail["target_price"] == 120.0
+
+    # 不传这两个字段的老客户端不受影响：默认 NULL，不是 0
+    plain = _post_trade(client, trade_date="2024-01-03").json()
+    assert plain["stop_loss"] is None
+    assert plain["target_price"] is None
+
+    # PATCH 能单独改其中一个，另一个保持不变
+    patched = client.patch(
+        f"/api/trades/{created['id']}", json={"target_price": 130.0}
+    ).json()
+    assert patched["target_price"] == 130.0
+    assert patched["stop_loss"] == 95.0
+
+
+@pytest.mark.parametrize("overrides", [
+    {"stop_loss": 0},
+    {"stop_loss": -3},
+    {"target_price": 0},
+])
+def test_stop_loss_validation(client, overrides):
+    assert _post_trade(client, **overrides).status_code == 422
+
+
+def test_old_trade_log_gets_new_columns(tmp_path):
+    """老库（trade_log 里没有这两列）启动时自动 ALTER TABLE 补列，历史行保留。"""
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE trade_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL, name TEXT, side TEXT NOT NULL,
+            trade_date TEXT NOT NULL, trade_time TEXT,
+            price REAL NOT NULL, quantity INTEGER NOT NULL, fee REAL NOT NULL DEFAULT 0,
+            reason TEXT, plan TEXT, emotion TEXT, tags TEXT NOT NULL DEFAULT '[]',
+            note TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
+        );
+        INSERT INTO trade_log
+            (symbol, side, trade_date, price, quantity, fee, tags, created_at, updated_at)
+        VALUES ('600519', 'buy', '2024-01-02', 100.0, 100, 5.0, '[]', 'x', 'x');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    init_db(db_path)
+    init_db(db_path)  # 幂等：第二次不应报错
+
+    check = connect(db_path)
+    try:
+        columns = {row["name"] for row in check.execute("PRAGMA table_info(trade_log)")}
+        assert {"stop_loss", "target_price"} <= columns
+        row = check.execute("SELECT stop_loss, target_price FROM trade_log").fetchone()
+        assert row["stop_loss"] is None and row["target_price"] is None
+    finally:
+        check.close()
+
+
 def test_api_token_guards_writes(tmp_path):
     guarded = replace(Settings(), db_path=tmp_path / "guarded.db", api_token="s3cret")
     init_db(guarded.db_path)

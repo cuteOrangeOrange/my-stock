@@ -11,7 +11,7 @@ from app.schemas import TradeCreate, TradeUpdate
 
 TRADE_FIELDS = (
     "id", "symbol", "name", "side", "trade_date", "trade_time",
-    "price", "quantity", "fee", "reason", "plan", "emotion",
+    "price", "quantity", "fee", "stop_loss", "target_price", "reason", "plan", "emotion",
     "tags", "note", "created_at", "updated_at", "deleted_at",
 )
 
@@ -45,12 +45,14 @@ def create_trade(conn: sqlite3.Connection, payload: TradeCreate) -> dict[str, An
             """
             INSERT INTO trade_log (
                 symbol, name, side, trade_date, trade_time, price, quantity, fee,
+                stop_loss, target_price,
                 reason, plan, emotion, tags, note, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.symbol, payload.name, payload.side, payload.trade_date,
                 payload.trade_time, payload.price, payload.quantity, payload.fee,
+                payload.stop_loss, payload.target_price,
                 payload.reason, payload.plan, payload.emotion,
                 json.dumps(payload.tags, ensure_ascii=False), payload.note,
                 now, now,

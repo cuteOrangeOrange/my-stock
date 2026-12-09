@@ -17,6 +17,8 @@ interface Props {
 const REASON_PRESETS = ['突破买入', '回踩支撑', '超跌反弹', '放量突破', '消息驱动', '跟随趋势']
 const EMOTIONS = ['冷静', '犹豫', '急躁', '贪婪', '恐惧']
 const CAPITAL_KEY = 'my-stock:capital'
+/** 单笔风险预算上限（占可用资金）：超过就标红，提醒仓位太重 */
+const RISK_BUDGET_PCT = 2
 
 const fieldClass =
   'w-full rounded-lg border border-line-2 bg-input px-2.5 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/10'
@@ -35,6 +37,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
   const [emotion, setEmotion] = useState('冷静')
   const [plan, setPlan] = useState('')
   const [fee, setFee] = useState('0')
+  const [stopLoss, setStopLoss] = useState('')
+  const [targetPrice, setTargetPrice] = useState('')
   const [tradeDate, setTradeDate] = useState(todayISO())
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -78,6 +82,21 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
 
   const quantity = qtyTyped ?? qtyFromAmount
   const amount = priceNum > 0 ? Number((quantity * priceNum).toFixed(2)) : 0
+
+  // ---- 风险预算：止损价 + 目标价 → 潜在亏损 / 占可用资金 / 盈亏比 ----
+  const stopNum = Number(stopLoss) || 0
+  const targetNum = Number(targetPrice) || 0
+  // 每股风险（买入价 − 止损价）；止损价为空或高于买入价时算不出，按 0 处理并提示
+  const riskPerShare = priceNum > 0 && stopNum > 0 ? priceNum - stopNum : 0
+  const feeNum = Number(fee) || 0
+  // 潜在亏损含买入手续费：真跌到止损位卖出，这笔钱是实打实没的
+  const riskAmount = riskPerShare > 0 ? riskPerShare * quantity + (quantity > 0 ? feeNum : 0) : 0
+  const riskPct = capital > 0 && riskAmount > 0 ? (riskAmount / capital) * 100 : 0
+  const rewardPerShare = priceNum > 0 && targetNum > 0 ? targetNum - priceNum : 0
+  const rrRatio = riskPerShare > 0 && rewardPerShare > 0 ? rewardPerShare / riskPerShare : null
+  const stopAbovePrice = stopNum > 0 && priceNum > 0 && stopNum >= priceNum
+  const targetBelowPrice = targetNum > 0 && priceNum > 0 && targetNum <= priceNum
+  const riskOverBudget = riskPct > RISK_BUDGET_PCT
 
   // 滑块的百分比只是金额的另一种表达，拖动仍然可用，但不是唯一入口
   const capacity = side === 'buy' ? capital : positionQty * priceNum
@@ -143,6 +162,10 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
     if (side === 'sell' && positionQty > 0 && quantity > positionQty) {
       return setError(`卖出数量超过持仓（${positionQty} 股）`)
     }
+    if (side === 'buy') {
+      if (stopAbovePrice) return setError('止损价要低于买入价，否则算不出潜在亏损')
+      if (targetBelowPrice) return setError('目标价要高于买入价，否则算不出盈亏比')
+    }
 
     setSubmitting(true)
     try {
@@ -154,6 +177,9 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
         price: Number(priceNum.toFixed(2)),
         quantity,
         fee: Number(fee) || 0,
+        // 卖出单没有「止损/目标」概念：只有买入才落库，避免把上一只票的计划带过去
+        stop_loss: side === 'buy' && stopNum > 0 ? Number(stopNum.toFixed(2)) : null,
+        target_price: side === 'buy' && targetNum > 0 ? Number(targetNum.toFixed(2)) : null,
         reason: reason.trim() || (tags.length ? tags.join('、') : null),
         plan: plan.trim() || null,
         emotion,
@@ -164,6 +190,8 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
       setTags([])
       setReason('')
       setPlan('')
+      setStopLoss('')
+      setTargetPrice('')
       setEmotion('冷静')
       setQtyInput('')
       setAmountInput('')
@@ -395,6 +423,100 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
           ) : null}
         </div>
 
+        {/* 止损 / 目标：只对买入有意义，卖出单不显示 */}
+        {side === 'buy' ? (
+          <div className="rounded-xl border border-line bg-soft p-3">
+            <div className="mb-1.5 flex items-baseline justify-between">
+              <span className="text-[11px] text-subtle">止损 / 目标（可选，用来算这笔的风险预算）</span>
+              <span className="text-[10px] text-faint">风险预算 {RISK_BUDGET_PCT}%</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className={labelClass} htmlFor="stopLoss">
+                  止损价
+                </label>
+                <div className="relative">
+                  <input
+                    id="stopLoss"
+                    value={stopLoss}
+                    onChange={(event) => setStopLoss(event.target.value.replace(/[^\d.]/g, ''))}
+                    inputMode="decimal"
+                    className={`${fieldClass} tnum pr-14`}
+                    placeholder="跌破就止损"
+                  />
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-faint">
+                    {stopNum > 0 && priceNum > 0 && riskPerShare > 0
+                      ? `−${((riskPerShare / priceNum) * 100).toFixed(1)}%`
+                      : '—'}
+                  </span>
+                </div>
+              </div>
+              <div>
+                <label className={labelClass} htmlFor="targetPrice">
+                  目标价
+                </label>
+                <div className="relative">
+                  <input
+                    id="targetPrice"
+                    value={targetPrice}
+                    onChange={(event) => setTargetPrice(event.target.value.replace(/[^\d.]/g, ''))}
+                    inputMode="decimal"
+                    className={`${fieldClass} tnum pr-14`}
+                    placeholder="涨到就止盈"
+                  />
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-faint">
+                    {targetNum > 0 && priceNum > 0 && rewardPerShare > 0
+                      ? `+${((rewardPerShare / priceNum) * 100).toFixed(1)}%`
+                      : '—'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-2 grid grid-cols-3 gap-2 border-t border-line pt-2">
+              <div>
+                <div className="text-[10px] text-faint">潜在亏损</div>
+                <div className={`tnum text-[12px] ${riskAmount > 0 ? 'text-up' : 'text-faint'}`}>
+                  {riskAmount > 0
+                    ? `−¥${riskAmount.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
+                    : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-faint">占可用资金</div>
+                <div
+                  className={`tnum text-[12px] ${
+                    riskOverBudget
+                      ? 'font-medium text-up'
+                      : riskAmount > 0
+                        ? 'text-ink-2'
+                        : 'text-faint'
+                  }`}
+                >
+                  {riskAmount > 0 ? `${riskPct.toFixed(2)}%` : '—'}
+                  {riskOverBudget ? <span className="ml-1 text-[10px]">超 2%</span> : null}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-faint">盈亏比</div>
+                <div className={`tnum text-[12px] ${rrRatio != null ? 'text-ink' : 'text-faint'}`}>
+                  {rrRatio != null ? `${rrRatio.toFixed(2)} : 1` : '—'}
+                </div>
+              </div>
+            </div>
+
+            {stopAbovePrice || targetBelowPrice || riskOverBudget ? (
+              <p className="mt-1.5 text-[10.5px] leading-relaxed text-warn">
+                {stopAbovePrice
+                  ? '止损价不低于买入价，先改对方向才能算风险。'
+                  : targetBelowPrice
+                    ? '目标价不高于买入价，先改对方向才能算盈亏比。'
+                    : `这笔最大亏损约占可用资金 ${riskPct.toFixed(2)}%，超过 ${RISK_BUDGET_PCT}% 的风险预算，建议减小仓位或收紧止损。`}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
         <div>
           <label className={labelClass}>买入逻辑归因</label>
           <div className="flex flex-wrap gap-1.5">
@@ -458,7 +580,7 @@ export function TradeForm({ watchlist, selected, rows, positions, onCreated, onI
               value={plan}
               onChange={(event) => setPlan(event.target.value)}
               className={fieldClass}
-              placeholder="跌破 1650 止损"
+              placeholder="持有条件 / 分批计划（止损价上面单独填）"
             />
           </div>
         </div>

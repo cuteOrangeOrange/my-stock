@@ -35,6 +35,10 @@ class TradeCreate(BaseModel):
     price: float = Field(gt=0, description="成交价")
     quantity: int = Field(gt=0, description="数量（股）")
     fee: float = Field(default=0.0, ge=0, description="手续费合计")
+    stop_loss: float | None = Field(
+        default=None, gt=0, description="计划止损价（买入时填，用于算潜在亏损与盈亏比）"
+    )
+    target_price: float | None = Field(default=None, gt=0, description="计划目标价（止盈价）")
     reason: str | None = Field(default=None, max_length=500, description="交易理由")
     plan: str | None = Field(default=None, max_length=500, description="当时计划：止损/止盈/持有条件")
     emotion: str | None = Field(default=None, max_length=32, description="情绪标签，如 急躁/冷静")
@@ -135,6 +139,8 @@ class TradeUpdate(BaseModel):
     price: float | None = Field(default=None, gt=0)
     quantity: int | None = Field(default=None, gt=0)
     fee: float | None = Field(default=None, ge=0)
+    stop_loss: float | None = Field(default=None, gt=0)
+    target_price: float | None = Field(default=None, gt=0)
     reason: str | None = Field(default=None, max_length=500)
     plan: str | None = Field(default=None, max_length=500)
     emotion: str | None = Field(default=None, max_length=32)
@@ -162,6 +168,8 @@ class TradeOut(BaseModel):
     quantity: int
     fee: float
     amount: float = Field(description="成交金额 = 价格 × 数量")
+    stop_loss: float | None = None
+    target_price: float | None = None
     reason: str | None = None
     plan: str | None = None
     emotion: str | None = None

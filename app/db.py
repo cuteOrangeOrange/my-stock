@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS trade_log (
     fee         REAL    NOT NULL DEFAULT 0 CHECK (fee >= 0),
     reason      TEXT,
     plan        TEXT,
+    stop_loss   REAL    CHECK (stop_loss IS NULL OR stop_loss > 0),   -- 计划止损价
+    target_price REAL   CHECK (target_price IS NULL OR target_price > 0), -- 计划目标价
     emotion     TEXT,
     tags        TEXT    NOT NULL DEFAULT '[]',    -- JSON 数组
     note        TEXT,
@@ -108,6 +110,25 @@ def connect(db_path: Path, readonly: bool = False) -> sqlite3.Connection:
     return conn
 
 
+#: 后加的列：老库（trade_log 已存在）靠 ALTER TABLE 补上，不用重建表
+TRADE_LOG_MIGRATIONS = (
+    ("stop_loss", "ALTER TABLE trade_log ADD COLUMN stop_loss REAL"),
+    ("target_price", "ALTER TABLE trade_log ADD COLUMN target_price REAL"),
+)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """给已存在的 trade_log 补新列（幂等）。
+
+    SQLite 的 `ADD COLUMN` 很快、不重写数据，直接按 PRAGMA 的列名判断就行；
+    老库里的历史成交这两列保持 NULL —— 「当时没定止损」和「止损为 0」是两件事。
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(trade_log)")}
+    for column, ddl in TRADE_LOG_MIGRATIONS:
+        if column not in columns:
+            conn.execute(ddl)
+
+
 def init_db(db_path: Path) -> None:
     """建表（幂等）。行情表由采集器负责创建，这里只保证本服务的表存在。"""
     path = Path(db_path)
@@ -122,6 +143,7 @@ def init_db(db_path: Path) -> None:
         with conn:
             conn.executescript(QUOTE_DDL)
             conn.executescript(SCHEMA)
+            _migrate(conn)
     finally:
         conn.close()
 
