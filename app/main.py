@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
 from app.db import connect, init_db
-from app.routers import diagnose, hk, jobs, stocks, trades, watchlist
+from app.routers import advice, diagnose, hk, jobs, stocks, trades, watchlist
 from app.routers import quotes as quotes_router
 from app.scheduler import describe_jobs
 from app.services.quotes import coverage as quote_coverage
@@ -67,6 +67,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(stocks.router)
     app.include_router(jobs.router)
     app.include_router(diagnose.router)
+    app.include_router(advice.router)
     app.include_router(hk.router)
 
     @app.exception_handler(sqlite3.OperationalError)

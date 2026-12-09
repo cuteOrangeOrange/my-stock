@@ -1,4 +1,4 @@
-import type { TagScore, TagStats } from '../types'
+import type { TagAdvice, TagScore, TagStats } from '../types'
 import { trendColor } from '../lib/format'
 import { Card, CardHeader } from './ui'
 
@@ -21,14 +21,26 @@ function money(value: number | null): string {
   return `${sign}${Math.abs(value).toLocaleString('zh-CN', { maximumFractionDigits: 0 })}`
 }
 
-/** 一条战法：标签 + 胜率条 + 关键数字。样本不足的整行压暗并写「小样本」。 */
+/** 结论词 → 徽章配色。「低效慎用」最抢眼，样本不足刻意弱化。 */
+const ADVICE_TONE: Record<TagAdvice['level'], string> = {
+  track: 'text-up border-up/40 bg-up-soft',
+  hold: 'text-ink-2 border-line-2 bg-soft-2',
+  watch: 'text-warn border-warn/35 bg-soft-2',
+  avoid: 'text-warn border-warn/55 bg-soft-2',
+  sample: 'text-faint border-line bg-transparent',
+  pending: 'text-faint border-line bg-transparent',
+}
+
+const COLS = 'grid-cols-[minmax(0,1fr)_44px_40px_60px_54px_96px]'
+
+/** 一条战法：标签 + 胜率条 + 关键数字 + 结论词。样本不足的整行压暗。 */
 function Row({ item }: { item: TagScore }) {
   const winRate = item.win_rate
   const pending = item.closed_count === 0
   return (
     <div
-      className={`grid grid-cols-[minmax(0,1fr)_54px_52px_64px_72px] items-center gap-2 px-4 py-2 ${
-        item.small_sample ? 'opacity-60' : ''
+      className={`grid ${COLS} items-center gap-2 px-4 py-2 ${
+        item.small_sample ? 'opacity-70' : ''
       }`}
       title={[
         `${item.tag}：买入 ${item.buy_count} 笔，已平仓 ${item.closed_count} 笔`,
@@ -70,6 +82,16 @@ function Row({ item }: { item: TagScore }) {
       <div className="tnum text-right text-[10.5px] text-faint">
         {pending ? `${item.buy_count} 买` : `${item.buy_count}买/${item.closed_count}平`}
       </div>
+      <div className="flex justify-end">
+        <span
+          className={`cursor-help rounded border px-1.5 py-[1px] text-[9.5px] leading-none ${
+            ADVICE_TONE[item.advice?.level ?? 'sample']
+          }`}
+          title={item.advice?.reason ?? ''}
+        >
+          {item.advice?.label ?? '—'}
+        </span>
+      </div>
     </div>
   )
 }
@@ -110,12 +132,15 @@ export function TagStatsPanel({ stats, loading }: Props) {
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-[minmax(0,1fr)_54px_52px_64px_72px] gap-2 border-b border-line px-4 py-1.5 text-[9.5px] text-faint">
+          <div className={`grid ${COLS} gap-2 border-b border-line px-4 py-1.5 text-[9.5px] text-faint`}>
             <span>战法</span>
             <span className="text-right">胜率</span>
             <span className="text-right">盈亏比</span>
             <span className="text-right">累计盈亏</span>
             <span className="text-right">买入/平仓</span>
+            <span className="text-right" title="按笔数、胜率、盈亏比与累计盈亏自动判定">
+              战法建议
+            </span>
           </div>
           <div className="divide-y divide-line/70">
             {tags.map((item) => (
@@ -124,6 +149,9 @@ export function TagStatsPanel({ stats, loading }: Props) {
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line px-4 py-2 text-[10px] text-faint">
             <span>盈亏比 = 平均赚 ÷ 平均亏</span>
+            <span>
+              建议：不足 5 笔「样本不足」· 胜率过半且盈亏比 ≥1.5「重点跟踪」· 亏钱且赢面小「低效慎用」（悬停看依据）
+            </span>
             {untagged && untagged.closed_count > 0 ? (
               <span>
                 {untagged.tag}（默认）{untagged.closed_count} 次平仓 · 胜率 {pct(untagged.win_rate)}

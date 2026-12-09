@@ -13,6 +13,7 @@ import type {
   TradeCreate,
   TradeList,
   TradePairs,
+  TradePlan,
   TradeStats,
   Trade,
   WatchItem,
@@ -213,6 +214,10 @@ export const api = {
     const suffix = query.toString() ? `?${query.toString()}` : ''
     return request<DiagnoseResponse>(`/api/analyze/${symbol}${suffix}`)
   },
+
+  /** 买卖点建议（规则版，不调大模型）：买点条件 / 止盈止损位 / 今日纪律红线 */
+  plan: (symbol: string) =>
+    request<TradePlan>(`/api/advice/${encodeURIComponent(symbol)}`),
 
   trades: (start?: string, end?: string, limit = 50, symbol?: string) => {
     const query = new URLSearchParams({ limit: String(limit) })

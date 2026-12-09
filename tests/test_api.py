@@ -300,6 +300,11 @@ def test_attribution_groups_by_tag_and_emotion(client):
     assert emotions["冷静"]["realized_pnl"] == pytest.approx(300.0)
     assert emotions["急躁"]["realized_pnl"] == pytest.approx(50.0)
 
+    # 归因同时给出 1~3 条行动建议：这里还剩 50 股没设止损，纪律那条排在第一位
+    assert 1 <= len(data["actions"]) <= 3
+    assert data["actions"][0]["title"] == "1 笔持仓还没设止损"
+    assert all(item["tone"] in {"warn", "up", "down", "info"} for item in data["actions"])
+
 
 def test_attribution_sorts_by_pnl_and_fills_empty_groups(client):
     """亏钱的组沉到下面；没打标签 / 没记情绪单独成组，不能和「赚 0」混在一起。"""
@@ -1359,6 +1364,150 @@ def test_tag_stats_multi_tag_counts_once_per_sell(settings):
     assert result["untagged"] is None
 
 
+def _advice_row(**overrides):
+    base = {
+        "closed_count": 0, "wins": 0, "losses": 0, "win_rate": None,
+        "total_pnl": 0.0, "payoff_ratio": None, "profit_factor": None, "open_count": 0,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_tag_advice_levels():
+    """结论词的判定顺序：先看样本量，再看胜负 —— 3 笔全胜不能推出「重点跟踪」。"""
+    from app.services import advice
+
+    assert advice.tag_advice(_advice_row())["label"] == "样本不足需观察"
+    assert advice.tag_advice(_advice_row(open_count=2))["label"] == "持仓待验证"
+    # 3 笔全胜、胜率 100%，但样本不够 → 仍然只给「样本不足」
+    assert advice.tag_advice(_advice_row(
+        closed_count=3, wins=3, win_rate=1.0, total_pnl=900.0, payoff_ratio=3.0
+    ))["label"] == "样本不足需观察"
+
+    weak = advice.tag_advice(_advice_row(
+        closed_count=8, wins=2, losses=6, win_rate=0.25,
+        total_pnl=-2000.0, payoff_ratio=0.6, profit_factor=0.5,
+    ))
+    assert weak["label"] == "低效慎用" and weak["level"] == "avoid"
+    assert "8 次平仓 2 胜 6 负" in weak["reason"]
+
+    best = advice.tag_advice(_advice_row(
+        closed_count=8, wins=6, losses=2, win_rate=0.75,
+        total_pnl=3000.0, payoff_ratio=2.1, profit_factor=3.0,
+    ))
+    assert best["label"] == "重点跟踪" and best["level"] == "track"
+
+    # 胜率不到一半但靠赔率赚钱：不能算「重点跟踪」，也不能算「低效」
+    carried = advice.tag_advice(_advice_row(
+        closed_count=8, wins=3, losses=5, win_rate=0.375,
+        total_pnl=800.0, payoff_ratio=2.5, profit_factor=1.5,
+    ))
+    assert carried["label"] == "靠盈亏比撑着" and carried["level"] == "hold"
+
+
+def test_action_summary_skips_placeholder_groups_and_puts_discipline_first():
+    """覆盖率够时，第一条必须是「没设止损」这种能当场做的事；
+    兜底组（投机 / 未记情绪）不能被说成「暂停投机」。"""
+    from app.services import advice
+
+    data = {
+        "summary": {"buy_count": 10, "closed_count": 12, "realized_pnl": -500.0, "tag_coverage": 0.8},
+        "tags": [
+            {"label": "突破买入", "closed_count": 6, "win_rate": 0.17, "realized_pnl": -3000.0},
+            {"label": "回踩支撑", "closed_count": 6, "win_rate": 0.67, "realized_pnl": 2000.0},
+            {"label": "投机", "closed_count": 4, "win_rate": 0.0, "realized_pnl": -900.0},
+        ],
+        "emotions": [
+            {"label": "急躁", "closed_count": 4, "win_rate": 0.25, "realized_pnl": -1200.0},
+            {"label": "未记情绪", "closed_count": 6, "win_rate": 0.17, "realized_pnl": -900.0},
+        ],
+    }
+    actions = advice.action_summary(data, unset_stop_lots=3, open_lots=4)
+    titles = [item["title"] for item in actions]
+    assert len(actions) == 3
+    assert titles[0] == "3 笔持仓还没设止损"
+    assert "暂停「突破买入」" in titles
+    assert all("投机" not in title and "未记情绪" not in title for title in titles)
+    assert all(item["text"] and item["tone"] for item in actions)
+
+
+def test_action_summary_marks_low_coverage_and_empty_portfolio():
+    from app.services import advice
+
+    empty = advice.action_summary(
+        {"summary": {"buy_count": 0, "closed_count": 0, "tag_coverage": None}, "tags": [], "emotions": []}
+    )
+    assert len(empty) == 1 and "还没有" in empty[0]["title"]
+
+    thin = advice.action_summary(
+        {
+            "summary": {"buy_count": 6, "closed_count": 2, "realized_pnl": -1500.0, "tag_coverage": 0.17},
+            "tags": [
+                {"label": "超跌反弹", "closed_count": 2, "win_rate": 0.0, "realized_pnl": -1500.0},
+            ],
+            "emotions": [],
+        },
+        unset_stop_lots=0,
+        open_lots=4,
+    )
+    titles = [item["title"] for item in thin]
+    assert titles[0] == "先补标签，归因才可信"
+    # 2 笔还不够 5 笔门槛：不能挑出来说「暂停」，只能提示还没够样本
+    assert any("还没有够样本的战法" in title for title in titles)
+    assert not any("暂停" in title for title in titles)
+
+
+def test_advice_plan_exposes_three_blocks(long_client):
+    """买卖点建议三块固定顺序，且每条都落在真实价格上。"""
+    body = long_client.get("/api/advice/600519").json()
+    assert body["meta"]["rule_based"] is True
+    assert [body[key]["title"] for key in ("entry", "exit", "discipline")] == [
+        "买点条件 / 观察位", "卖点 / 止盈止损位", "今日纪律红线",
+    ]
+    assert body["entry"]["items"] and body["exit"]["items"] and body["discipline"]["items"]
+    # 空仓：没有持仓成本，但结构参考位和「先定止损再算股数」都要在
+    assert body["position"]["has_position"] is False
+    assert body["exit"]["items"][0]["kind"] == "stop"
+    assert "未设止损" in body["exit"]["items"][0]["text"]
+    assert any("没建仓" in item["text"] for item in body["discipline"]["items"])
+    # 每个带价格的条目都必须落在真实日线的价格区间里（不是模型/规则编出来的数）
+    series = long_client.get(
+        "/api/quotes/600519", params={"limit": 500, "signal": "none"}
+    ).json()["bars"]
+    lowest = min(bar["low"] for bar in series)
+    highest = max(bar["high"] for bar in series)
+    priced = [
+        item for block in ("entry", "exit", "discipline") for item in body[block]["items"]
+        if item["price"] is not None
+    ]
+    assert priced, "三块里至少要有一个可核对的观察价"
+    for item in priced:
+        assert lowest - 0.01 <= item["price"] <= highest + 0.01
+
+
+def test_advice_plan_uses_manual_stop(long_client):
+    """填过止损就走 [预设止损]，并算出「打到止损要亏多少」。"""
+    long_client.post("/api/trades", json={
+        "symbol": "600519", "side": "buy", "trade_date": "2024-04-28",
+        "price": 100.0, "quantity": 10, "fee": 0.0, "stop_loss": 95.0,
+        "emotion": "冷静", "tags": ["突破买入"],
+    })
+    body = long_client.get("/api/advice/600519").json()
+    assert body["position"]["has_position"] is True
+    assert body["position"]["stop_source"] == "manual"
+    first = body["exit"]["items"][0]
+    assert "[预设止损] 95.00" in first["text"]
+    assert body["discipline"]["items"][0]["price"] == 95.0
+    # 有持仓就不再提示「先定止损再算股数」，改成风险预算提醒
+    assert any("可用资金 2%" in item["text"] for item in body["discipline"]["items"])
+
+
+def test_advice_plan_needs_enough_bars(client):
+    response = client.get("/api/advice/600519")
+    assert response.status_code == 422
+    assert "至少需要 20 根" in response.json()["detail"]
+
+
 def test_tag_stats_endpoint_and_untagged_group(client, settings):
     conn = connect(settings.db_path)
     _insert_trade(conn, symbol="600519", side="buy", day="2026-01-05", price=10, quantity=100)
@@ -1378,6 +1527,9 @@ def test_tag_stats_endpoint_and_untagged_group(client, settings):
     assert untagged["closed_count"] == 1
     assert untagged["losses"] == 1
     assert untagged["total_pnl"] == pytest.approx(-100.0)
+    # 一笔亏钱的平仓，样本只有 1 笔 → 只能「样本不足需观察」
+    assert untagged["advice"]["level"] == "sample"
+    assert "1 次平仓" in untagged["advice"]["reason"]
 
 
 def test_pairs_endpoint_links_buy_lots_to_sell(client):

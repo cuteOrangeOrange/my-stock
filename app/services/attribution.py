@@ -18,8 +18,9 @@ import sqlite3
 from collections import defaultdict
 from typing import Any, Iterable
 
-#: 少于这个平仓样本数，胜率只能当参考（前端压暗并标「小样本」）
-MIN_SAMPLE = 5
+from app.services.advice import MIN_SAMPLE, action_summary
+
+#: MIN_SAMPLE 来自 `advice`：样本门槛只有一处定义，建议词和面板才不会被改成两个数
 
 #: 没打标签的买入统一归到「投机」（不是兜底组，是用户定的默认口径）
 UNTAGGED = "投机"
@@ -142,13 +143,20 @@ def summarize(
     tags = _dimension(closed, open_lots, "tags", UNTAGGED)
     emotions = _dimension(closed, open_lots, "emotion", NO_EMOTION)
 
+    # 未平仓批次里有多少笔没填止损：这是「纪律」维度，比任何胜率都该先处理，
+    # 所以跟归因一起算出来，交给 action_summary 出一句提醒。
+    stop_by_buy = {trade["id"]: trade.get("stop_loss") for trade in trades}
+    unset_stop_lots = sum(
+        1 for lot in open_lots if not stop_by_buy.get(lot.get("buy_id"))
+    )
+
     # 账户口径：一笔卖出只算一次（不按标签重复计）
     by_sell: dict[int, float] = defaultdict(float)
     for item in closed:
         by_sell[item["sell_id"]] += item["pnl"]
     realized = sum(by_sell.values())
 
-    return {
+    payload = {
         "range": {"start": start, "end": end},
         "params": {
             "min_sample": MIN_SAMPLE,
@@ -169,3 +177,9 @@ def summarize(
         "tags": tags,
         "emotions": emotions,
     }
+    payload["actions"] = action_summary(
+        payload,
+        unset_stop_lots=unset_stop_lots,
+        open_lots=len(open_lots),
+    )
+    return payload

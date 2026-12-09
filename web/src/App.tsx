@@ -10,6 +10,7 @@ import type {
   TagStats,
   Trade,
   TradePair,
+  TradePlan,
   TradeStats,
   WatchItem,
 } from './types'
@@ -22,6 +23,7 @@ import { TradeLog } from './components/TradeLog'
 import { StatsPanel } from './components/StatsPanel'
 import { TagStatsPanel } from './components/TagStatsPanel'
 import { AttributionPanel } from './components/AttributionPanel'
+import { TradePlanPanel } from './components/TradePlanPanel'
 import { DiagnoseDrawer } from './components/DiagnoseDrawer'
 import { todayISO } from './lib/format'
 import { useTheme } from './hooks/useTheme'
@@ -49,6 +51,10 @@ export default function App() {
   /** 按买入标签拆的战法战绩 */
   const [tagStats, setTagStats] = useState<TagStats | null>(null)
   const [attribution, setAttribution] = useState<Attribution | null>(null)
+  /** 当前标的的买卖点建议（规则版，随标的与成交变化重算） */
+  const [plan, setPlan] = useState<TradePlan | null>(null)
+  const [planLoading, setPlanLoading] = useState(false)
+  const [planError, setPlanError] = useState<string | null>(null)
   const [status, setStatus] = useState<'loading' | 'online' | 'offline'>('loading')
   const [banner, setBanner] = useState<string | null>(null)
   const [chartLoading, setChartLoading] = useState(false)
@@ -192,6 +198,35 @@ export default function App() {
       cancelled = true
     }
   }, [selected, chartVersion, range])
+
+  // 买卖点建议：和 K 线同一批数据算出来的，换标的 / 补成交 / 刷新行情都要跟着变
+  useEffect(() => {
+    if (!selected) {
+      setPlan(null)
+      setPlanError(null)
+      return
+    }
+    let cancelled = false
+    setPlanLoading(true)
+    setPlanError(null)
+    api
+      .plan(selected)
+      .then((data) => {
+        if (!cancelled) setPlan(data)
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setPlan(null)
+          setPlanError(error instanceof Error ? error.message : '买卖点建议生成失败')
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPlanLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selected, tradeVersion, chartVersion])
 
   // 换标的 / 交易增删后，重拉该标的的全部成交用于 K 线打点
   useEffect(() => {
@@ -411,6 +446,7 @@ export default function App() {
                 setRange(value)
               }}
             />
+            <TradePlanPanel plan={plan} loading={planLoading} error={planError} />
             {/* 「近 30 日表现」和「买卖点归因」并排；窄屏自动摞起来 */}
             <div className="grid grid-cols-1 items-start gap-4 min-[1280px]:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
               <StatsPanel stats={stats} />

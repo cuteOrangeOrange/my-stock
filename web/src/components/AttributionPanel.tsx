@@ -1,4 +1,4 @@
-import type { Attribution, AttributionRow } from '../types'
+import type { ActionItem, Attribution, AttributionRow } from '../types'
 import { trendColor } from '../lib/format'
 import { Card, CardHeader } from './ui'
 
@@ -155,6 +155,49 @@ function pct(value: number | null): string {
   return value == null ? '—' : `${Math.round(value * 100)}%`
 }
 
+/** 建议语气：warn=纪律/覆盖率，up=可沿用（红），down=该停（绿），info=中性 */
+const ACTION_TONE: Record<ActionItem['tone'], { dot: string; title: string; border: string }> = {
+  warn: { dot: 'bg-warn', title: 'text-warn', border: 'border-warn/30' },
+  up: { dot: 'bg-up', title: 'text-up', border: 'border-up/25' },
+  down: { dot: 'bg-down', title: 'text-down', border: 'border-down/25' },
+  info: { dot: 'bg-subtle', title: 'text-ink-2', border: 'border-line' },
+}
+
+/** 归因面板顶部：把数字翻成 2~3 条能照做的动作，排在最前面，不用先读表 */
+function ActionBanner({ actions }: { actions: ActionItem[] }) {
+  if (!actions.length) return null
+  return (
+    <div className="border-b border-line bg-soft/50 px-4 py-3">
+      <div className="mb-2 flex items-baseline justify-between">
+        <span className="text-[11px] font-medium text-ink-2">行动建议摘要</span>
+        <span className="text-[9.5px] text-faint">按紧迫度排序 · 规则生成，可逐条核对</span>
+      </div>
+      <ul className="space-y-1.5">
+        {actions.map((action) => {
+          const tone = ACTION_TONE[action.tone] ?? ACTION_TONE.info
+          return (
+            <li
+              key={action.title}
+              className={`flex items-start gap-2 rounded-lg border bg-panel px-2.5 py-2 ${tone.border}`}
+            >
+              <span className={`mt-[6px] h-1.5 w-1.5 shrink-0 rounded-full ${tone.dot}`} />
+              <div className="min-w-0">
+                <div className="flex items-baseline gap-2">
+                  <span className={`text-[11.5px] font-medium ${tone.title}`}>{action.title}</span>
+                  {action.metric ? (
+                    <span className="tnum shrink-0 text-[10px] text-faint">{action.metric}</span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 text-[10.5px] leading-relaxed text-muted">{action.text}</p>
+              </div>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
 export function AttributionPanel({ data, loading = false }: Props) {
   const summary = data?.summary
   // 逻辑和情绪两块共用一个刻度：否则「标签 +4200」和「情绪 −4000」的条形看着一样长
@@ -181,6 +224,7 @@ export function AttributionPanel({ data, loading = false }: Props) {
         <p className="px-4 py-6 text-[11px] text-faint">加载中…</p>
       ) : (
         <>
+          <ActionBanner actions={data?.actions ?? []} />
           <Section
             title="按买入逻辑归因"
             hint={`标签覆盖 ${pct(summary?.tag_coverage ?? null)}`}

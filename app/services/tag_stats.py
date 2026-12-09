@@ -22,8 +22,7 @@ import sqlite3
 from collections import defaultdict
 from typing import Any, Iterable
 
-#: 少于这个平仓样本数，胜率只能当参考（看板里标灰）
-MIN_SAMPLE = 5
+from app.services.advice import MIN_SAMPLE, tag_advice
 
 #: 没打标签的买入归到这一组
 #: 没打标签的买入按「投机」计（和 attribution 面板同一个口径）
@@ -138,6 +137,8 @@ def summarize(conn: sqlite3.Connection, start: str | None = None, end: str | Non
         score["buy_count"] = buy_by_tag.get(tag, 0)
         score["open_count"] = open_by_tag.get(tag, {}).get("count", 0)
         score["open_cost"] = round(open_by_tag.get(tag, {}).get("cost", 0.0), 2)
+        # 结论词跟着数字走：「样本不足 / 低效慎用 / 重点跟踪」都由同一行数据推出
+        score["advice"] = tag_advice(score)
         scores.append(score)
 
     scores.sort(

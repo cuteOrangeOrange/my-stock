@@ -192,6 +192,13 @@ export interface TradeStats {
 }
 
 /** GET /api/trades/tag-stats：一种买入战法的战绩 */
+/** 战法结论词：重点跟踪 / 低效慎用 / 样本不足需观察…（后端 advice.tag_advice 生成） */
+export interface TagAdvice {
+  level: 'track' | 'hold' | 'watch' | 'avoid' | 'sample' | 'pending'
+  label: string
+  reason: string
+}
+
 export interface TagScore {
   tag: string
   buy_count: number
@@ -215,6 +222,7 @@ export interface TagScore {
   last_sell_date: string | null
   open_count: number
   open_cost: number
+  advice: TagAdvice
 }
 
 /** 归因面板的一行：一个标签组或一个情绪组 */
@@ -234,6 +242,14 @@ export interface AttributionRow {
   open_count: number
 }
 
+/** 归因面板顶部的一条行动建议 */
+export interface ActionItem {
+  tone: 'warn' | 'down' | 'up' | 'info'
+  title: string
+  text: string
+  metric: string | null
+}
+
 export interface Attribution {
   range: { start: string | null; end: string | null }
   params: { min_sample: number; note: string }
@@ -247,6 +263,8 @@ export interface Attribution {
   }
   tags: AttributionRow[]
   emotions: AttributionRow[]
+  /** 2~3 条按紧迫度排好的执行建议 */
+  actions: ActionItem[]
 }
 
 export interface TagStats {
@@ -510,4 +528,43 @@ export interface ScreenshotImportResult {
   skipped: { trade: ScreenshotTrade; existing_id: number; match: string }[]
   skipped_count: number
   watchlist_added: boolean
+}
+
+/** 买卖点建议里的一条：文字 +（可选）要盯的价格 */
+export interface PlanItem {
+  kind: 'trigger' | 'zone' | 'stop' | 'target' | 'protect' | 'risk' | 'rule' | 'note'
+  price: number | null
+  text: string
+}
+
+export interface PlanBlock {
+  title: string
+  items: PlanItem[]
+  note: string
+}
+
+/** `GET /api/advice/{symbol}`：结合持仓与 K 线指标的规则版买卖点建议 */
+export interface TradePlan {
+  symbol: string
+  name: string | null
+  trade_date: string
+  close: number | null
+  pct_change: number | null
+  meta: { bars: number; rule_based: boolean; note: string }
+  position: {
+    has_position: boolean
+    quantity: number
+    avg_cost: number | null
+    unrealized_pct: number | null
+    stop_loss: number | null
+    stop_source: 'manual' | 'none'
+    reference_stop: DiagnosePosition['reference_stop']
+    protect: DiagnosePosition['protect']
+    target_price: number | null
+    tags: string[]
+    emotion: string | null
+  }
+  entry: PlanBlock
+  exit: PlanBlock
+  discipline: PlanBlock
 }
