@@ -187,7 +187,17 @@ export interface TradeStats {
   range: { start: string | null; end: string | null }
   overview: StatsOverview
   positions: Position[]
-  closed_trades: { id: number; symbol: string; sell_date: string; pnl: number; pnl_pct: number | null }[]
+  closed_trades: {
+    id: number
+    symbol: string
+    name?: string | null
+    sell_date: string
+    matched_quantity?: number
+    avg_cost?: number
+    sell_price?: number
+    pnl: number
+    pnl_pct: number | null
+  }[]
   monthly_pnl: { month: string; pnl: number }[]
 }
 

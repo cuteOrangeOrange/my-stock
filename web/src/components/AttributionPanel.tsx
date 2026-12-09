@@ -33,7 +33,7 @@ function Row({ item, maxAbs }: { item: AttributionRow; maxAbs: number }) {
   const positive = item.realized_pnl >= 0
   return (
     <div
-      className={`grid grid-cols-[minmax(0,1fr)_38px_44px_74px] items-center gap-2 px-4 py-[7px] ${
+      className={`grid grid-cols-[minmax(0,1fr)_34px_40px_70px] items-center gap-1.5 px-3 py-[6px] ${
         item.small_sample ? 'opacity-65' : ''
       }`}
       title={[
@@ -119,19 +119,19 @@ function Section({
   const closed = rows.filter((item) => item.closed_count > 0)
   const openOnly = rows.filter((item) => item.closed_count === 0)
   return (
-    <div>
-      <div className="flex items-center justify-between px-4 pb-1 pt-2">
-        <span className="text-[11px] text-subtle">{title}</span>
-        <span className="text-[9.5px] text-faint">{hint}</span>
+    <div className="min-w-0">
+      <div className="flex items-baseline justify-between gap-2 px-3 pb-1">
+        <span className="text-[11px] font-medium text-ink-2">{title}</span>
+        <span className="shrink-0 text-[9.5px] text-faint">{hint}</span>
       </div>
-      <div className="grid grid-cols-[minmax(0,1fr)_38px_44px_74px] gap-2 border-b border-line px-4 pb-1 text-[9.5px] text-faint">
+      <div className="grid grid-cols-[minmax(0,1fr)_34px_40px_70px] items-baseline gap-1.5 border-b border-line px-3 pb-1 text-[9.5px] text-faint">
         <span>分组</span>
         <span className="text-right">笔数</span>
         <span className="text-right">胜率</span>
         <span className="text-right">已实现盈亏</span>
       </div>
       {rows.length === 0 ? (
-        <p className="px-4 py-3 text-[11px] text-faint">还没有可归因的平仓记录</p>
+        <p className="px-3 py-3 text-[11px] text-faint">还没有可归因的平仓记录</p>
       ) : (
         <>
           {closed.map((item) => (
@@ -167,18 +167,18 @@ const ACTION_TONE: Record<ActionItem['tone'], { dot: string; title: string; bord
 function ActionBanner({ actions }: { actions: ActionItem[] }) {
   if (!actions.length) return null
   return (
-    <div className="border-b border-line bg-soft/50 px-4 py-3">
+    <div className="border-b border-line bg-soft/50 px-3 py-2.5">
       <div className="mb-2 flex items-baseline justify-between">
         <span className="text-[11px] font-medium text-ink-2">行动建议摘要</span>
         <span className="text-[9.5px] text-faint">按紧迫度排序 · 规则生成，可逐条核对</span>
       </div>
-      <ul className="space-y-1.5">
+      <ul className="space-y-1">
         {actions.map((action) => {
           const tone = ACTION_TONE[action.tone] ?? ACTION_TONE.info
           return (
             <li
               key={action.title}
-              className={`flex items-start gap-2 rounded-lg border bg-panel px-2.5 py-2 ${tone.border}`}
+              className={`flex items-start gap-2 rounded-lg border bg-panel px-2.5 py-1.5 ${tone.border}`}
             >
               <span className={`mt-[6px] h-1.5 w-1.5 shrink-0 rounded-full ${tone.dot}`} />
               <div className="min-w-0">
@@ -225,19 +225,24 @@ export function AttributionPanel({ data, loading = false }: Props) {
       ) : (
         <>
           <ActionBanner actions={data?.actions ?? []} />
-          <Section
-            title="按买入逻辑归因"
-            hint={`标签覆盖 ${pct(summary?.tag_coverage ?? null)}`}
-            rows={data?.tags ?? []}
-            maxAbs={maxAbs}
-          />
-          <Section
-            title="按当时情绪"
-            hint={`情绪覆盖 ${pct(summary?.emotion_coverage ?? null)}`}
-            rows={data?.emotions ?? []}
-            maxAbs={maxAbs}
-          />
-          <p className="border-t border-line px-4 py-2 text-[9.5px] leading-relaxed text-faint">
+
+          {/* 两个归因维度并排：共用一套列宽和刻度，扫一眼就能横向对比 */}
+          <div className="grid grid-cols-1 gap-x-4 gap-y-2 px-0 pt-2 sm:grid-cols-2 sm:divide-x sm:divide-line">
+            <Section
+              title="按买入逻辑归因"
+              hint={`标签覆盖 ${pct(summary?.tag_coverage ?? null)}`}
+              rows={data?.tags ?? []}
+              maxAbs={maxAbs}
+            />
+            <Section
+              title="按当时情绪"
+              hint={`情绪覆盖 ${pct(summary?.emotion_coverage ?? null)}`}
+              rows={data?.emotions ?? []}
+              maxAbs={maxAbs}
+            />
+          </div>
+
+          <p className="border-t border-line px-3 py-1.5 text-[9.5px] leading-relaxed text-faint">
             {lowCoverage
               ? `只有 ${pct(summary?.tag_coverage ?? null)} 的买入打了标签，其余按「投机」默认归组；补完标签再看结论更准。`
               : '一笔买入带多个标签时会在每个标签下各算一次，因此各组盈亏相加不等于账户总盈亏；未平仓只计笔数，不进胜率。'}

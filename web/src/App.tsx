@@ -447,12 +447,13 @@ export default function App() {
               }}
             />
             <TradePlanPanel plan={plan} loading={planLoading} error={planError} />
-            {/* 「近 30 日表现」和「买卖点归因」并排；窄屏自动摞起来 */}
-            <div className="grid grid-cols-1 items-start gap-4 min-[1280px]:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
+            {/* 归因占整行宽度，逻辑/情绪才并得下双列 */}
+            <AttributionPanel data={attribution} loading={refreshing} />
+            {/* 「近 30 日表现」和「战法胜率」并排；窄屏自动摞起来 */}
+            <div className="grid grid-cols-1 items-start gap-4 min-[1380px]:grid-cols-[minmax(300px,340px)_minmax(0,1fr)]">
               <StatsPanel stats={stats} />
-              <AttributionPanel data={attribution} loading={refreshing} />
+              <TagStatsPanel stats={tagStats} loading={refreshing} />
             </div>
-            <TagStatsPanel stats={tagStats} loading={refreshing} />
           </section>
 
           {/* 右：交易复盘记录 */}

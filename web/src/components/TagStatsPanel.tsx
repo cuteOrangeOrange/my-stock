@@ -39,7 +39,7 @@ function Row({ item }: { item: TagScore }) {
   const pending = item.closed_count === 0
   return (
     <div
-      className={`grid ${COLS} items-center gap-2 px-4 py-2 ${
+      className={`grid ${COLS} items-center gap-1.5 px-3 py-1.5 ${
         item.small_sample ? 'opacity-70' : ''
       }`}
       title={[
@@ -132,7 +132,7 @@ export function TagStatsPanel({ stats, loading }: Props) {
         </div>
       ) : (
         <>
-          <div className={`grid ${COLS} gap-2 border-b border-line px-4 py-1.5 text-[9.5px] text-faint`}>
+          <div className={`grid ${COLS} gap-1.5 border-b border-line px-3 py-1 text-[9.5px] text-faint`}>
             <span>战法</span>
             <span className="text-right">胜率</span>
             <span className="text-right">盈亏比</span>
