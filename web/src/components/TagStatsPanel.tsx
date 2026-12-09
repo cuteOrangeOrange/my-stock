@@ -126,7 +126,7 @@ export function TagStatsPanel({ stats, loading }: Props) {
             <span>盈亏比 = 平均赚 ÷ 平均亏</span>
             {untagged && untagged.closed_count > 0 ? (
               <span>
-                未打标签 {untagged.closed_count} 次平仓 · 胜率 {pct(untagged.win_rate)}
+                {untagged.tag}（默认）{untagged.closed_count} 次平仓 · 胜率 {pct(untagged.win_rate)}
               </span>
             ) : null}
             <span className="ml-auto">

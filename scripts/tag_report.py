@@ -42,6 +42,11 @@ def _num(value: float | None, digits: int = 2) -> str:
     return "—" if value is None else f"{value:.{digits}f}"
 
 
+def row_label(item: dict) -> str:
+    """兜底组也带上「默认」字样，免得和真的手打标签混淆。"""
+    return f"{item['tag']}（默认）" if item["tag"] == tag_stats.UNTAGGED else item["tag"]
+
+
 def _print_table(result: dict, *, dump_untagged: bool) -> None:
     tags = result["tags"]
     overview = result["overview"]
@@ -76,9 +81,9 @@ def _print_table(result: dict, *, dump_untagged: bool) -> None:
     if dump_untagged and result["untagged"]:
         item = result["untagged"]
         print(
-            f"\n未打标签：买入 {item['buy_count']} 笔，平仓 {item['closed_count']} 次，"
+            f"\n{row_label(item)}：买入 {item['buy_count']} 笔，平仓 {item['closed_count']} 次，"
             f"胜率 {_pct(item['win_rate'])}，累计 {_money(item['total_pnl'])}"
-            "  ← 这部分提升了样本量，但没法归因到任何战法"
+            "  ← 没打标签的买入默认落在这一组"
         )
 
     if any(item["small_sample"] for item in tags):
@@ -107,7 +112,7 @@ def main() -> int:
     parser.add_argument("--end", default=None, help="结束日期 YYYY-MM-DD（含）")
     parser.add_argument("--json", action="store_true", help="输出 JSON，不打印表格")
     parser.add_argument("--csv", default=None, help="导出 CSV 路径")
-    parser.add_argument("--hide-untagged", action="store_true", help="不打印未打标签那组")
+    parser.add_argument("--hide-untagged", action="store_true", help="不打印「投机」（没打标签的默认组）")
     args = parser.parse_args()
 
     db_path = Path(args.db).expanduser() if args.db else get_settings().db_path

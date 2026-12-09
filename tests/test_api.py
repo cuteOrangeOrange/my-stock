@@ -321,7 +321,7 @@ def test_attribution_sorts_by_pnl_and_fills_empty_groups(client):
 
     data = client.get("/api/trades/attribution").json()
     assert [row["label"] for row in data["tags"]][0] == "突破买入"
-    assert data["tags"][-1]["label"] == "未打标签"
+    assert data["tags"][-1]["label"] == "投机"   # 没打标签的买入按「投机」默认归组
     assert data["tags"][-1]["realized_pnl"] == pytest.approx(-200.0)
     assert [row["label"] for row in data["emotions"]][0] == "冷静"
     assert data["emotions"][-1]["label"] == "未记情绪"
@@ -1242,7 +1242,7 @@ def test_tag_stats_endpoint_and_untagged_group(client, settings):
     assert body["overview"]["tagged_closed_count"] == 0
     assert body["tags"] == []
     untagged = body["untagged"]
-    assert untagged["tag"] == "未打标签"
+    assert untagged["tag"] == "投机"
     assert untagged["closed_count"] == 1
     assert untagged["losses"] == 1
     assert untagged["total_pnl"] == pytest.approx(-100.0)

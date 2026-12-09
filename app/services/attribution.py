@@ -21,7 +21,8 @@ from typing import Any, Iterable
 #: 少于这个平仓样本数，胜率只能当参考（前端压暗并标「小样本」）
 MIN_SAMPLE = 5
 
-UNTAGGED = "未打标签"
+#: 没打标签的买入统一归到「投机」（不是兜底组，是用户定的默认口径）
+UNTAGGED = "投机"
 NO_EMOTION = "未记情绪"
 
 

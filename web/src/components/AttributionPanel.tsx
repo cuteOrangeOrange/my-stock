@@ -7,8 +7,8 @@ interface Props {
   loading?: boolean
 }
 
-/** 后端给的兜底分组名，样式上要弱化，别和真实分组抢注意力 */
-const UNTAGGED = '未打标签'
+/** 没打标签的买入后端统一归到「投机」；情绪没记仍单独成组，样式上弱化 */
+const DEFAULT_TAG = '投机'
 const NO_EMOTION = '未记情绪'
 
 function money(value: number): string {
@@ -25,7 +25,9 @@ function money(value: number): string {
  * 所以「哪类在贡献利润、哪类在制造亏损」不用读数字也能看出来。
  */
 function Row({ item, maxAbs }: { item: AttributionRow; maxAbs: number }) {
-  const fallback = item.label === UNTAGGED || item.label === NO_EMOTION
+  // 「投机」是默认分组，不是没归因：正常显示，只在名字后挂个「默认」小标
+  const isDefaultTag = item.label === DEFAULT_TAG
+  const fallback = item.label === NO_EMOTION
   const pending = item.closed_count === 0
   const width = maxAbs > 0 ? Math.min(100, (Math.abs(item.realized_pnl) / maxAbs) * 100) : 0
   const positive = item.realized_pnl >= 0
@@ -53,6 +55,9 @@ function Row({ item, maxAbs }: { item: AttributionRow; maxAbs: number }) {
           <span className={`truncate text-[12px] ${fallback ? 'text-subtle' : 'text-ink-2'}`}>
             {item.label}
           </span>
+          {isDefaultTag ? (
+            <span className="shrink-0 text-[9.5px] text-faint">默认</span>
+          ) : null}
           {pending && item.open_count > 0 ? (
             <span className="shrink-0 text-[9.5px] text-faint">持仓 {item.open_count}</span>
           ) : null}
@@ -190,7 +195,7 @@ export function AttributionPanel({ data, loading = false }: Props) {
           />
           <p className="border-t border-line px-4 py-2 text-[9.5px] leading-relaxed text-faint">
             {lowCoverage
-              ? `只有 ${pct(summary?.tag_coverage ?? null)} 的买入打了标签，下面这些分组还说明不了问题；补完标签再看结论。`
+              ? `只有 ${pct(summary?.tag_coverage ?? null)} 的买入打了标签，其余按「投机」默认归组；补完标签再看结论更准。`
               : '一笔买入带多个标签时会在每个标签下各算一次，因此各组盈亏相加不等于账户总盈亏；未平仓只计笔数，不进胜率。'}
           </p>
         </>

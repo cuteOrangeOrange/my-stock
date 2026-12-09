@@ -26,7 +26,8 @@ from typing import Any, Iterable
 MIN_SAMPLE = 5
 
 #: 没打标签的买入归到这一组
-UNTAGGED = "未打标签"
+#: 没打标签的买入按「投机」计（和 attribution 面板同一个口径）
+UNTAGGED = "投机"
 
 
 def fifo_with_tags(
