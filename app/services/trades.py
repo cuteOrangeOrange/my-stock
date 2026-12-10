@@ -194,6 +194,88 @@ def find_duplicate(
     return None, ""
 
 
+SPLIT_WINDOW_SECONDS = 300
+
+
+def _clock_seconds(value: str | None) -> int | None:
+    """`13:24:09` -> 48249；解析不了就当没时间。"""
+    if not value:
+        return None
+    parts = str(value).strip().split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        numbers = [int(item) for item in parts[:3]]
+    except ValueError:
+        return None
+    while len(numbers) < 3:
+        numbers.append(0)
+    return numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
+
+
+def find_split_duplicates(
+    conn: sqlite3.Connection, trades: Iterable[dict[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """券商拆单/并单造成的「看起来不一样、其实是同一批成交」。
+
+    实际场景：交割单里同一价位拆成两笔（100 股 + 100 股，时间差 1 秒），
+    而库里当时是手工按合计录了一条（200 股）。逐笔精确判重会漏掉，
+    重复导入就把仓位算成两倍。
+
+    口径：股票 + 方向 + 日期 + 价格（±0.005）分桶，桶内时间跨度 ≤ 5 分钟，
+    且截图合计股数 == 库里同价位合计股数时，整桶判为库里已有成交。
+    两边股数对不上就不动，交给用户自己判断。
+    """
+    buckets: dict[tuple, list[int]] = {}
+    items = list(trades)
+    for index, item in enumerate(items):
+        code = (item.get("symbol") or "").strip()
+        if not code:
+            continue
+        key = (
+            code,
+            item["side"],
+            item["trade_date"],
+            round(float(item["price"]), 3),
+        )
+        buckets.setdefault(key, []).append(index)
+
+    found: dict[int, dict[str, Any]] = {}
+    for (code, side, trade_date, price), indexes in buckets.items():
+        if len(indexes) < 2:
+            continue  # 单笔的走精确判重就够了，这里只管拆单
+        clocks = [_clock_seconds(items[index].get("trade_time")) for index in indexes]
+        if any(item is None for item in clocks):
+            continue
+        if max(clocks) - min(clocks) > SPLIT_WINDOW_SECONDS:
+            continue
+        parsed_quantity = sum(int(items[index]["quantity"]) for index in indexes)
+
+        rows = conn.execute(
+            """
+            SELECT * FROM trade_log
+            WHERE deleted_at IS NULL AND symbol = ? AND side = ? AND trade_date = ?
+              AND ABS(price - ?) < ?
+            """,
+            (code, side, trade_date, float(price), PRICE_EPS),
+        ).fetchall()
+        nearby = []
+        for row in rows:
+            clock = _clock_seconds(row["trade_time"])
+            if clock is None:
+                nearby.append(row)          # 手工补录常常只有日期
+            elif min(clocks) - SPLIT_WINDOW_SECONDS <= clock <= max(clocks) + SPLIT_WINDOW_SECONDS:
+                nearby.append(row)
+        if not nearby:
+            continue
+        if sum(int(row["quantity"]) for row in nearby) != parsed_quantity:
+            continue
+        target = row_to_dict(nearby[0])
+        for index in indexes:
+            found[index] = target
+    return found
+
+
 def trades_for_symbol(conn: sqlite3.Connection, symbol: str) -> list[dict[str, Any]]:
     """某只标的的全部成交（含已软删除之外的），按时间正序。
 

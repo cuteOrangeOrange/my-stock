@@ -112,39 +112,72 @@ async def parse_image(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # 截图里只读到名称、没读到代码时（港股 HK1810 这类很容易被模型漏掉），用名称反查兜底
-    if not result["symbol"] and result["name"]:
-        candidates = stock_names.find_by_name(conn, result["name"])
+    for trade in result["trades"]:
+        if trade.get("symbol") or not trade.get("name"):
+            continue
+        candidates = stock_names.find_by_name(conn, trade["name"])
         if candidates:
-            result["symbol"] = candidates[0]["symbol"]
+            trade["symbol"] = candidates[0]["symbol"]
             if len(candidates) > 1:
-                others = "、".join(f"{item['symbol']} {item['name']}" for item in candidates[1:])
+                others = "、".join(
+                    f"{item['symbol']} {item['name']}" for item in candidates[1:]
+                )
                 result["warnings"].append(
-                    f"名称「{result['name']}」匹配到多只，先按 {result['symbol']} 处理；"
+                    f"名称「{trade['name']}」匹配到多只，先按 {trade['symbol']} 处理；"
                     f"如果不对，可选：{others}"
                 )
             else:
                 result["warnings"].append(
-                    f"截图里没读到代码，已按名称「{result['name']}」匹配到 {result['symbol']}"
+                    f"截图里没读到代码，已按名称「{trade['name']}」匹配到 {trade['symbol']}"
                 )
 
-    if not result["symbol"]:
-        suffix = f"名称「{result['name']}」也没在名称库里匹配到" if result["name"] else "也没读到股票名称"
+    missing = [trade for trade in result["trades"] if not trade.get("symbol")]
+    if missing:
         raise HTTPException(
             status_code=422,
-            detail=f"没读到股票代码，{suffix}；请把顶部的股票名称/代码一起截进来",
+            detail=(
+                f"有 {len(missing)} 笔成交没读到股票代码"
+                "（名称也没在名称库里匹配到）；请把带「证券代码」列的部分一起截进来"
+            ),
         )
 
-    name = result["name"] or stock_names.lookup(conn, result["symbol"])
-    in_watchlist = result["symbol"] in {row["symbol"] for row in trade_service.list_watch(conn)}
-    # 先跟库里对一遍：重复的笔数在勾选列表里灰掉，不让用户误加
+    # 一张交割单可能横跨多只股票：逐笔按自己的代码判重，再按代码汇总给前端
     trades = screenshot_service.annotate_duplicates(conn, result["symbol"], result["trades"])
     duplicates = sum(1 for item in trades if item.get("duplicate_of"))
+
+    watch_symbols = {row["symbol"] for row in trade_service.list_watch(conn)}
+    grouped: dict[str, dict[str, Any]] = {}
+    for item in trades:
+        code = item["symbol"]
+        group = grouped.setdefault(
+            code,
+            {
+                "symbol": code,
+                "name": "",
+                "count": 0,
+                "duplicates": 0,
+                "in_watchlist": code in watch_symbols,
+            },
+        )
+        group["count"] += 1
+        if item.get("duplicate_of"):
+            group["duplicates"] += 1
+        if not group["name"]:
+            group["name"] = (item.get("name") or "").strip() or stock_names.lookup(conn, code)
+    for item in grouped.values():
+        if not item["name"]:
+            item["name"] = stock_names.lookup(conn, item["symbol"])
+
+    symbols = [grouped[key] for key in sorted(grouped)]
+    single = symbols[0] if len(symbols) == 1 else None
     return {
         **result,
         "trades": trades,
         "duplicates": duplicates,
-        "name": name,
-        "in_watchlist": in_watchlist,
+        "symbols": symbols,
+        "symbol": single["symbol"] if single else "",
+        "name": single["name"] if single else None,
+        "in_watchlist": bool(single and single["in_watchlist"]),
     }
 
 

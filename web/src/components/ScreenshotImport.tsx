@@ -167,7 +167,7 @@ export function ScreenshotImport({ onImported, defaultOpen = false }: Props) {
     setError(null)
     try {
       const result = await api.importTrades({
-        symbol: parsed.symbol,
+        symbol: parsed.symbol || null,
         name: parsed.name,
         trades,
         add_to_watchlist: true,
@@ -175,10 +175,16 @@ export function ScreenshotImport({ onImported, defaultOpen = false }: Props) {
       const skippedNote = result.skipped_count
         ? `，跳过 ${result.skipped_count} 笔已在库中的重复成交`
         : ''
+      const symbolCount = result.symbols?.length ?? (result.symbol ? 1 : 0)
+      const symbolNote = symbolCount > 1 ? `（${symbolCount} 只标的）` : ''
+      const added = result.watchlist_added_symbols ?? []
+      const addedNote = added.length
+        ? `，${added.length > 1 ? `${added.length} 只标的` : (result.name ?? added[0])} 已加入自选池`
+        : result.watchlist_added
+          ? `，${result.name ?? result.symbol} 已加入自选池`
+          : ''
       setOk(
-        `${result.created ? `已记录 ${result.created} 笔` : '没有新增成交'}${skippedNote}${
-          result.watchlist_added ? `，${result.name ?? result.symbol} 已加入自选池` : ''
-        }`,
+        `${result.created ? `已记录 ${result.created} 笔${symbolNote}` : '没有新增成交'}${skippedNote}${addedNote}`,
       )
       setParsed(null)
       setPicked(new Set())
@@ -289,16 +295,26 @@ export function ScreenshotImport({ onImported, defaultOpen = false }: Props) {
       {open && parsed ? (
         <div className="mt-2.5">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px]">
-            <span className="font-medium text-ink">
-              {parsed.symbol} {parsed.name ?? ''}
-            </span>
-            <span className="text-faint">识别 {parsed.trades.length} 笔</span>
+            {parsed.symbol ? (
+              <span className="font-medium text-ink">
+                {parsed.symbol} {parsed.name ?? ''}
+              </span>
+            ) : (
+              <span className="font-medium text-ink">
+                识别到 {parsed.symbols?.length ?? 0} 只标的
+              </span>
+            )}
+            <span className="text-faint">· {parsed.trades.length} 笔成交</span>
             {parsed.duplicates > 0 ? (
               <span className="rounded bg-soft-2 px-1.5 py-0.5 text-[10.5px] text-warn">
                 {parsed.duplicates} 笔已在库中，默认跳过
               </span>
             ) : null}
-            {!parsed.in_watchlist ? (
+            {!parsed.symbol && (parsed.symbols?.length ?? 0) > 1 ? (
+              <span className="rounded bg-up-soft px-1.5 py-0.5 text-[10.5px] text-up">
+                不在自选池的标的导入时自动加入
+              </span>
+            ) : !parsed.in_watchlist ? (
               <span className="rounded bg-up-soft px-1.5 py-0.5 text-[10.5px] text-up">
                 不在自选池，导入时自动加入
               </span>
@@ -316,7 +332,9 @@ export function ScreenshotImport({ onImported, defaultOpen = false }: Props) {
                   key={key}
                   title={
                     duplicate
-                      ? `这笔已在交易记录 #${trade.duplicate_of} 里，重复导入会被跳过`
+                      ? trade.duplicate_match === 'split'
+                        ? `券商把这一笔拆成了几笔下单，交易记录 #${trade.duplicate_of} 已按合计录过，导入会跳过`
+                        : `这笔已在交易记录 #${trade.duplicate_of} 里，重复导入会被跳过`
                       : undefined
                   }
                   className={`flex items-center gap-2 rounded-md border px-2 py-1.5 text-[11.5px] transition ${
@@ -342,6 +360,7 @@ export function ScreenshotImport({ onImported, defaultOpen = false }: Props) {
                     }}
                     className="size-3.5 accent-rose-500"
                   />
+                  <span className="tnum w-[52px] shrink-0 text-ink-2">{trade.symbol}</span>
                   <span
                     className={`rounded px-1.5 py-0.5 text-[10.5px] ${
                       trade.side === 'buy' ? 'bg-up-soft text-up' : 'bg-down-soft text-down'
@@ -360,7 +379,7 @@ export function ScreenshotImport({ onImported, defaultOpen = false }: Props) {
                   </span>
                   {duplicate ? (
                     <span className="shrink-0 rounded bg-soft-2 px-1 py-0.5 text-[10px] text-warn">
-                      已存在
+                      {trade.duplicate_match === 'split' ? '拆单已记' : '已存在'}
                     </span>
                   ) : null}
                 </label>

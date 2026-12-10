@@ -1287,6 +1287,118 @@ def test_parse_image_resolves_symbol_by_name(client, settings, monkeypatch):
     assert any("按名称" in item for item in body["warnings"])
 
 
+def test_parse_image_multi_symbol_statement(client, monkeypatch):
+    """「当日成交」交割单横跨多只股票：逐笔带代码，顶层 symbol 留空也要能解析。"""
+    from app.services import screenshot
+
+    payload = {
+        "symbol": "",
+        "name": "",
+        "trades": [
+            {"symbol": "000995", "name": "皇台酒业", "side": "buy", "trade_date": "2026-12-10",
+             "trade_time": "09:40:38", "price": 17.11, "quantity": 300, "fee": 0, "amount": 5133.0},
+            {"symbol": "601985", "name": "中国核电", "side": "sell", "trade_date": "2026-12-10",
+             "trade_time": "10:54:54", "price": 9.54, "quantity": 2200, "fee": 0, "amount": 20988.0},
+            {"symbol": "601985", "name": "中国核电", "side": "buy", "trade_date": "2026-12-10",
+             "trade_time": "09:43:52", "price": 9.64, "quantity": 2000, "fee": 0, "amount": 19280.0},
+        ],
+    }
+
+    monkeypatch.setattr(
+        screenshot, "call_llm_with_provider",
+        lambda messages, settings: (json.dumps(payload, ensure_ascii=False), _provider()),
+    )
+
+    response = client.post(
+        "/api/trades/parse-image",
+        files={"file": ("all.png", b"\x89PNG\r\n\x1a\n fake", "image/png")},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["symbol"] == ""                       # 多标的时顶层不给代码
+    assert [item["symbol"] for item in body["symbols"]] == ["000995", "601985"]
+    counts = {item["symbol"]: item["count"] for item in body["symbols"]}
+    assert counts == {"000995": 1, "601985": 2}
+    assert {item["symbol"] for item in body["trades"]} == {"000995", "601985"}
+    # 排序按成交时间：09:40 / 09:43 / 10:54
+    assert [item["trade_time"] for item in body["trades"]] == ["09:40:38", "09:43:52", "10:54:54"]
+
+
+def test_import_multi_symbol_trades(client):
+    """导入接口按逐笔代码分组写库，多只标的都进自选池。"""
+    payload = {
+        "add_to_watchlist": True,
+        "trades": [
+            {"symbol": "000995", "name": "皇台酒业", "side": "buy", "trade_date": "2026-12-10",
+             "trade_time": "09:40:38", "price": 17.11, "quantity": 300, "fee": 0},
+            {"symbol": "601579", "name": "会稽山", "side": "buy", "trade_date": "2026-12-10",
+             "trade_time": "09:45:00", "price": 28.71, "quantity": 100, "fee": 0},
+            {"symbol": "601579", "name": "会稽山", "side": "sell", "trade_date": "2026-12-10",
+             "trade_time": "11:18:59", "price": 28.4, "quantity": 100, "fee": 0},
+        ],
+    }
+    response = client.post("/api/trades/import", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["created"] == 3
+    assert body["symbol"] == ""                       # 多标的时不指定单只
+    per_symbol = {item["symbol"]: item["created"] for item in body["symbols"]}
+    assert per_symbol == {"000995": 1, "601579": 2}
+    assert set(body["watchlist_added_symbols"]) == {"000995", "601579"}
+
+    watch = {item["symbol"] for item in client.get("/api/watchlist").json()["items"]}
+    assert {"000995", "601579"} <= watch
+    assert client.get("/api/trades", params={"symbol": "601579"}).json()["total"] == 2
+    assert client.get("/api/trades", params={"symbol": "000995"}).json()["total"] == 1
+
+
+def test_parse_image_detects_split_fill_duplicate(client, monkeypatch):
+    """券商拆单：库里按合计录了 200 股，截图拆成两笔 100 股，导入不能重复记账。"""
+    from app.services import screenshot
+
+    created = client.post("/api/trades/import", json={
+        "symbol": "300750",
+        "name": "宁德时代",
+        "add_to_watchlist": False,
+        "trades": [{"side": "buy", "trade_date": "2026-12-10", "trade_time": "13:24:09",
+                    "price": 202.74, "quantity": 200, "fee": 5.0}],
+    }).json()
+    assert created["created"] == 1
+    existing_id = created["ids"][0]
+
+    payload = {
+        "symbol": "",
+        "trades": [
+            {"symbol": "300750", "name": "宁德时代", "side": "buy", "trade_date": "2026-12-10",
+             "trade_time": "13:24:08", "price": 202.74, "quantity": 100, "fee": 0},
+            {"symbol": "300750", "name": "宁德时代", "side": "buy", "trade_date": "2026-12-10",
+             "trade_time": "13:24:09", "price": 202.74, "quantity": 100, "fee": 0},
+        ],
+    }
+    monkeypatch.setattr(
+        screenshot, "call_llm_with_provider",
+        lambda messages, settings: (json.dumps(payload, ensure_ascii=False), _provider()),
+    )
+
+    parsed = client.post(
+        "/api/trades/parse-image",
+        files={"file": ("split.png", b"\x89PNG\r\n\x1a\n fake", "image/png")},
+    ).json()
+    assert parsed["duplicates"] == 2
+    assert all(item["duplicate_match"] == "split" for item in parsed["trades"])
+    assert {item["duplicate_of"] for item in parsed["trades"]} == {existing_id}
+
+    # 直接导入也不该多记账：两笔都被判成拆单重复
+    again = client.post("/api/trades/import", json={
+        "add_to_watchlist": False,
+        "trades": payload["trades"],
+    }).json()
+    assert again["created"] == 0
+    assert again["skipped_count"] == 2
+    assert all(item["match"] == "split" for item in again["skipped"])
+    assert client.get("/api/trades", params={"symbol": "300750"}).json()["total"] == 1
+
+
 def test_parse_image_rejects_blank_screenshot(client, monkeypatch):
     from app.services import screenshot
 

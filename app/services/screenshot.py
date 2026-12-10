@@ -27,14 +27,17 @@ ALLOWED_MIME = ("image/png", "image/jpeg", "image/webp")
 PROMPT = """这是券商 App 的成交记录 / 交割单截图（可能上方还带有行情报价区域）。
 
 只提取「真实成交明细」，行情报价、五档盘口、当前价、涨跌幅都不算成交。
+一张交割单里可能有**多只股票**（例如「当日成交」列表），每一行都要带自己的代码和名称。
 
 严格输出 JSON，不要 markdown 代码块，不要任何解释文字：
 
 {
-  "symbol": "A 股 6 位数字（601985）；港股 5 位数字（01810）；识别不到就给空字符串",
-  "name": "股票名称，识别不到就给空字符串",
+  "symbol": "整张图只有一只股票时才填；多只股票留空字符串",
+  "name": "同上，多只股票留空字符串",
   "trades": [
     {
+      "symbol": "这一笔的代码：A 股 6 位（601985）；港股 5 位（01810）",
+      "name": "这一笔的股票名称",
       "side": "buy 或 sell",
       "trade_date": "YYYY-MM-DD",
       "trade_time": "HH:MM:SS，没写时间就留空字符串",
@@ -57,7 +60,9 @@ PROMPT = """这是券商 App 的成交记录 / 交割单截图（可能上方还
 8. 代码优先看顶部标题栏。港股常写成 HK1810 / 1810.HK / 01810，一律输出 5 位数字并左补 0（HK1810 → 01810）；
    A 股（沪 60xxxx / 深 00xxxx、30xxxx）原样输出 6 位。不要把港股写成 6 位或带 HK 前缀。
 9. name 原样保留（如「小米集团-W」），不要翻译、不要去掉 -W / -SW 这类标记。
-10. 港股 App 的「建仓 / 清仓」分组标题只是持仓周期的分隔线，不是成交，别当成一笔。"""
+10. 港股 App 的「建仓 / 清仓」分组标题只是持仓周期的分隔线，不是成交，别当成一笔。
+11. 交割单有「证券代码 / 证券名称」列时，逐行照抄到 trades[].symbol / trades[].name，不要因为股票多就省掉，
+    也不要把不同股票的行合并成一只。第 4 位是 6 位数字（A 股）还是 5 位（港股）按列里的原值判断。"""
 
 
 class ScreenshotError(RuntimeError):
@@ -145,24 +150,40 @@ def _symbol(value: Any) -> str:
 
 
 def normalize(raw: dict[str, Any]) -> dict[str, Any]:
-    """把模型输出归一化成可直接入库的结构，问题记进 warnings。"""
+    """把模型输出归一化成可直接入库的结构，问题记进 warnings。
+
+    一张交割单可能横跨多只股票（「当日成交」列表），所以代码/名称是**逐笔**属性：
+    顶层 `symbol` 只在这一张图里只有一只股票时才有意义，逐笔的 `symbol` 优先。
+    """
     warnings: list[str] = []
     trades: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
 
-    symbol = _symbol(raw.get("symbol"))
-    is_hk = len(symbol) == 5
-    hk_amount_converted = False
+    top_symbol = _symbol(raw.get("symbol"))
+    top_name = str(raw.get("name") or "").strip()
 
     rows = raw.get("trades")
     if not isinstance(rows, list):
         rows = []
         warnings.append("模型没有返回 trades 数组")
 
+    hk_amount_converted = False
+
     for index, row in enumerate(rows, start=1):
         if not isinstance(row, dict):
             warnings.append(f"第 {index} 条格式异常，已跳过")
             continue
+
+        symbol = _symbol(row.get("symbol")) or top_symbol
+        row_name = str(row.get("name") or "").strip()
+        # 单标的截图的名称常写在顶部，逐行没带；多标的时不能这样兜底，否则每行都被套上第一只的名字
+        if not row_name and top_name and (not symbol or symbol == top_symbol):
+            row_name = top_name
+        # 只有名称没有代码的行先留着：路由层还能拿名称反查代码（港股 HK1810 常读丢）
+        if not symbol and not row_name:
+            warnings.append(f"第 {index} 条既没代码也没名称，已跳过")
+            continue
+        is_hk = len(symbol) == 5
 
         side = _side(row.get("side"))
         if not side:
@@ -202,7 +223,7 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
             amount = computed
 
         trade_time = _time(row.get("trade_time"))
-        key = (side, trade_date, trade_time, round(price, 3), quantity)
+        key = (symbol, side, trade_date, trade_time, round(price, 3), quantity)
         if key in seen:
             warnings.append(f"第 {index} 条与前面的记录重复，已去重")
             continue
@@ -210,6 +231,8 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
 
         trades.append(
             {
+                "symbol": symbol,
+                "name": row_name,
                 "side": side,
                 "trade_date": trade_date,
                 "trade_time": trade_time,
@@ -221,7 +244,7 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
         )
 
     # 按成交时间正序，导入后与券商流水顺序一致
-    trades.sort(key=lambda item: (item["trade_date"], item["trade_time"] or ""))
+    trades.sort(key=lambda item: (item["trade_date"], item["trade_time"] or "", item["symbol"]))
 
     if hk_amount_converted:
         warnings.insert(
@@ -230,9 +253,24 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
             "这里按 港币成交价 × 数量 记金额，费用原样保留，所以成本和盈亏都是港币口径",
         )
 
+    groups: dict[str, dict[str, Any]] = {}
+    for item in trades:
+        if not item["symbol"]:
+            continue
+        group = groups.setdefault(
+            item["symbol"], {"symbol": item["symbol"], "name": "", "count": 0}
+        )
+        group["count"] += 1
+        if not group["name"] and item["name"]:
+            group["name"] = item["name"]
+    symbols = [groups[key] for key in sorted(groups)]
+
+    unresolved = any(not item["symbol"] for item in trades)
+    single = symbols[0] if (len(symbols) == 1 and not unresolved) else None
     return {
-        "symbol": symbol,
-        "name": str(raw.get("name") or "").strip(),
+        "symbol": single["symbol"] if single else "",
+        "name": (single["name"] or top_name) if single else "",
+        "symbols": symbols,
         "trades": trades,
         "warnings": warnings,
     }
@@ -288,6 +326,7 @@ def parse_screenshot(image_bytes: bytes, mime: str, settings: Settings) -> dict[
 def annotate_duplicates(conn, symbol: str, trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """给识别出的每一笔打上 `duplicate_of`（命中库里已有成交时是那条的 id）。
 
+    一张交割单可能多只股票，所以逐笔用自己的 `symbol`；调用方传的 `symbol` 只在逐笔没带时兜底。
     只查库、不写库，供 `POST /api/trades/parse-image` 返回给前端做勾选前的提示。
     """
     from app.services import trades as trade_service
@@ -296,7 +335,7 @@ def annotate_duplicates(conn, symbol: str, trades: list[dict[str, Any]]) -> list
     for item in trades:
         row, matched = trade_service.find_duplicate(
             conn,
-            symbol=symbol,
+            symbol=item.get("symbol") or symbol,
             side=item["side"],
             trade_date=item["trade_date"],
             trade_time=item.get("trade_time"),
@@ -310,13 +349,24 @@ def annotate_duplicates(conn, symbol: str, trades: list[dict[str, Any]]) -> list
                 "duplicate_match": matched or None,
             }
         )
+
+    # 逐笔判重漏掉的「拆单/并单」：同一价位拆成几笔，库里是合计的一条
+    splits = trade_service.find_split_duplicates(
+        conn,
+        [{**item, "symbol": item.get("symbol") or symbol} for item in rows],
+    )
+    for index, target in splits.items():
+        if rows[index]["duplicate_of"]:
+            continue
+        rows[index]["duplicate_of"] = target["id"]
+        rows[index]["duplicate_match"] = "split"
     return rows
 
 
 def import_trades(
     conn,
     *,
-    symbol: str,
+    symbol: str | None,
     name: str | None,
     trades: list[dict[str, Any]],
     add_to_watchlist: bool = True,
@@ -324,6 +374,7 @@ def import_trades(
 ) -> dict[str, Any]:
     """批量写入交易流水；标的不在自选池时顺手加进去。
 
+    一张交割单可能含多只股票：逐笔的 `symbol` 优先，`symbol` 参数只在单标的截图（或旧客户端）时兜底。
     逐条走 `trade_service.create_trade`，保证和手工录入走同一套校验/时间戳。
     导入前先按「股票+方向+日期+时间+价格+数量」判重：库里已有的成交直接跳过，
     所以同一张交割单重复粘贴不会写出重复流水（`skip_duplicates=False` 可强制写入）。
@@ -332,14 +383,34 @@ def import_trades(
     from app.services import trades as trade_service
     from app.schemas import TradeCreate
 
-    display_name = (name or "").strip() or stock_names.lookup(conn, symbol)
+    fallback = (symbol or "").strip()
+    display: dict[str, str] = {}
+    for item in trades:
+        code = (item.get("symbol") or fallback).strip()
+        if not code:
+            raise ValueError("有一笔成交没带股票代码，无法入库")
+        row_name = (item.get("name") or (name if code == fallback else "") or "").strip()
+        if row_name and not display.get(code):
+            display[code] = row_name
+
     created: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    for item in trades:
+    split_hits: dict[int, dict[str, Any]] = {}
+    if skip_duplicates:
+        split_hits = trade_service.find_split_duplicates(
+            conn,
+            [{**item, "symbol": (item.get("symbol") or fallback).strip()} for item in trades],
+        )
+    for index, item in enumerate(trades):
+        code = (item.get("symbol") or fallback).strip()
+        if skip_duplicates and index in split_hits:
+            skipped.append({"trade": {**item, "symbol": code},
+                            "existing_id": split_hits[index]["id"], "match": "split"})
+            continue
         if skip_duplicates:
             row, matched = trade_service.find_duplicate(
                 conn,
-                symbol=symbol,
+                symbol=code,
                 side=item["side"],
                 trade_date=item["trade_date"],
                 trade_time=item.get("trade_time"),
@@ -347,11 +418,13 @@ def import_trades(
                 quantity=int(item["quantity"]),
             )
             if row:
-                skipped.append({"trade": item, "existing_id": row["id"], "match": matched})
+                skipped.append({"trade": {**item, "symbol": code},
+                                "existing_id": row["id"], "match": matched})
                 continue
+        resolved_name = display.get(code) or stock_names.lookup(conn, code)
         payload = TradeCreate(
-            symbol=symbol,
-            name=display_name or None,
+            symbol=code,
+            name=resolved_name or None,
             side=item["side"],
             trade_date=item["trade_date"],
             trade_time=item.get("trade_time"),
@@ -361,19 +434,42 @@ def import_trades(
         )
         created.append(trade_service.create_trade(conn, payload))
 
-    watchlist_added = False
+    codes = sorted({(item.get("symbol") or fallback).strip() for item in trades})
+    added: list[str] = []
     existing = {row["symbol"] for row in trade_service.list_watch(conn)}
-    if add_to_watchlist and symbol not in existing:
-        trade_service.add_watch(conn, symbol, display_name or None, note="由交割单截图导入")
-        watchlist_added = True
+    if add_to_watchlist:
+        for code in codes:
+            if code in existing:
+                continue
+            watch_name = display.get(code) or stock_names.lookup(conn, code) or None
+            trade_service.add_watch(conn, code, watch_name, note="由交割单截图导入")
+            added.append(code)
+
+    if len(codes) == 1:
+        only = codes[0]
+        result_symbol = only
+        result_name = display.get(only) or stock_names.lookup(conn, only) or None
+    else:
+        result_symbol = ""
+        result_name = None
 
     return {
-        "symbol": symbol,
-        "name": display_name or None,
+        "symbol": result_symbol,
+        "name": result_name,
+        "symbols": [
+            {
+                "symbol": code,
+                "name": display.get(code) or stock_names.lookup(conn, code) or None,
+                "created": sum(1 for row in created if row["symbol"] == code),
+                "skipped": sum(1 for row in skipped if row["trade"]["symbol"] == code),
+            }
+            for code in codes
+        ],
         "created": len(created),
         "ids": [item["id"] for item in created],
         "items": created,
         "skipped": skipped,
         "skipped_count": len(skipped),
-        "watchlist_added": watchlist_added,
+        "watchlist_added": bool(added),
+        "watchlist_added_symbols": added,
     }

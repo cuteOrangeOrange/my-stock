@@ -325,27 +325,33 @@ export default function App() {
 
   /** 截图批量导入后：自选可能新增，交易列表也变了，整体刷新一次 */
   async function handleImported(result: ScreenshotImportResult) {
+    const codes = result.symbols?.map((item) => item.symbol)
+      ?? (result.symbol ? [result.symbol] : [])
     let syncNote = ''
-    if (result.watchlist_added) {
-      // 新入池的标的库里一行行情都没有，必须马上补，否则 K 线是空的
+    // 新入池的标的库里一行行情都没有，得马上补，否则 K 线是空的。
+    // 多标的交割单一次可能有十来只，逐只同步太慢，交给 refresh 里的补数流程处理。
+    if (result.watchlist_added && codes.length === 1) {
       try {
-        const synced = await api.sync([result.symbol])
+        const synced = await api.sync(codes)
         const failed = synced.results.find((item) => item.status === 'error')
-        syncNote = failed ? '，历史行情拉取失败，可点 K 线上的「立即同步」重试' : `，已补 ${synced.rows} 根日线`
+        syncNote = failed
+          ? '，历史行情拉取失败，可点 K 线上的「立即同步」重试'
+          : `，已补 ${synced.rows} 根日线`
       } catch {
         syncNote = '，历史行情拉取失败，可点 K 线上的「立即同步」重试'
       }
+    } else if (result.watchlist_added) {
+      syncNote = '，行情会在后台补齐'
     }
     await refresh()
-    setSelected(result.symbol)
+    if (codes.length === 1) setSelected(codes[0])
     const skippedNote = result.skipped_count
       ? `，${result.skipped_count} 笔已在库里跳过`
       : ''
-    setBanner(
-      `已从截图记录 ${result.created} 笔 ${result.symbol} ${result.name ?? ''}${skippedNote}${
-        result.watchlist_added ? '，并加入自选池' : ''
-      }${syncNote}`,
-    )
+    const title = codes.length > 1
+      ? `已从截图记录 ${result.created} 笔（${codes.length} 只标的）`
+      : `已从截图记录 ${result.created} 笔 ${result.symbol} ${result.name ?? ''}`
+    setBanner(`${title}${skippedNote}${result.watchlist_added ? '，并加入自选池' : ''}${syncNote}`)
   }
 
   /** K 线空着时手动拉一次该标的的历史日线 */

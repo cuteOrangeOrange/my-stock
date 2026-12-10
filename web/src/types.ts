@@ -503,6 +503,9 @@ export interface DiagnoseResponse {
 }
 
 export interface ScreenshotTrade {
+  /** 这一笔的标的：一张交割单可能横跨多只股票，逐笔带 */
+  symbol?: string | null
+  name?: string | null
   side: Side
   trade_date: string
   trade_time: string | null
@@ -516,9 +519,20 @@ export interface ScreenshotTrade {
   duplicate_match?: string | null
 }
 
+/** 识别结果里的一只标的（多标的交割单逐只汇总） */
+export interface ScreenshotSymbolGroup {
+  symbol: string
+  name: string
+  count: number
+  duplicates: number
+  in_watchlist: boolean
+}
+
 export interface ScreenshotParseResponse {
+  /** 整张图只有一只股票时才有值；多标的为空字符串 */
   symbol: string
   name: string | null
+  symbols: ScreenshotSymbolGroup[]
   trades: ScreenshotTrade[]
   warnings: string[]
   /** 实际读图的端点，如 hunyuan(hy4-flash) */
@@ -531,6 +545,13 @@ export interface ScreenshotParseResponse {
 export interface ScreenshotImportResult {
   symbol: string
   name: string | null
+  /** 逐只标的的写入结果（多标的交割单） */
+  symbols?: {
+    symbol: string
+    name: string | null
+    created: number
+    skipped: number
+  }[]
   created: number
   ids: number[]
   items: Trade[]
@@ -538,6 +559,7 @@ export interface ScreenshotImportResult {
   skipped: { trade: ScreenshotTrade; existing_id: number; match: string }[]
   skipped_count: number
   watchlist_added: boolean
+  watchlist_added_symbols?: string[]
 }
 
 /** 买卖点建议里的一条：文字 +（可选）要盯的价格 */

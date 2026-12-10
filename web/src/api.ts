@@ -141,7 +141,7 @@ export const api = {
 
   /** 把勾选的成交批量入库；标的不在自选池会自动加入 */
   importTrades: (payload: {
-    symbol: string
+    symbol?: string | null
     name?: string | null
     trades: ScreenshotTrade[]
     add_to_watchlist?: boolean

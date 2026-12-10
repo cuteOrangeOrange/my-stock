@@ -47,8 +47,8 @@ class TradeCreate(BaseModel):
 
     @field_validator("symbol")
     @classmethod
-    def _symbol(cls, value: str) -> str:
-        return _check_symbol(value)
+    def _symbol(cls, value: str | None) -> str | None:
+        return _check_symbol(value) if value else None
 
     @field_validator("trade_date")
     @classmethod
@@ -76,6 +76,10 @@ class ScreenshotTrade(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    symbol: str | None = Field(
+        default=None, description="这一笔的标的（一张交割单多只股票时逐笔带）"
+    )
+    name: str | None = Field(default=None, max_length=32)
     side: Literal["buy", "sell"]
     trade_date: str
     trade_time: str | None = None
@@ -86,6 +90,11 @@ class ScreenshotTrade(BaseModel):
     duplicate_of: int | None = Field(
         default=None, description="命中库里已有成交时，那条记录的 id（仅回显用）"
     )
+
+    @field_validator("symbol")
+    @classmethod
+    def _trade_symbol(cls, value: str | None) -> str | None:
+        return _check_symbol(value) if value else None
 
     @field_validator("trade_date")
     @classmethod
@@ -115,7 +124,9 @@ class ScreenshotImport(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    symbol: str = Field(description="6 位股票代码")
+    symbol: str | None = Field(
+        default=None, description="单标的截图的股票代码；多标的时留空，逐笔带 symbol"
+    )
     name: str | None = Field(default=None, max_length=32)
     trades: list[ScreenshotTrade] = Field(min_length=1, description="至少一笔成交")
     add_to_watchlist: bool = Field(default=True, description="不在自选池时自动加入")
@@ -125,8 +136,8 @@ class ScreenshotImport(BaseModel):
 
     @field_validator("symbol")
     @classmethod
-    def _symbol(cls, value: str) -> str:
-        return _check_symbol(value)
+    def _symbol(cls, value: str | None) -> str | None:
+        return _check_symbol(value) if value else None
 
 
 class TradeUpdate(BaseModel):
@@ -213,8 +224,8 @@ class WatchItemCreate(BaseModel):
 
     @field_validator("symbol")
     @classmethod
-    def _symbol(cls, value: str) -> str:
-        return _check_symbol(value)
+    def _symbol(cls, value: str | None) -> str | None:
+        return _check_symbol(value) if value else None
 
 
 class WatchItem(BaseModel):
