@@ -321,6 +321,48 @@ asked, has_today = run_sync("00:00", "guard_off")
 check("收盘后请求到当天", asked["end"] == _real_today, asked["end"])
 check("收盘后可写当天", has_today == 1, f"today_rows={has_today}")
 
+# 17) 日线接口还没放出当天时，用收盘实时快照补一根当天 K 线
+sina_rt = ('var hq_str_sz002379="宏桥控股,12.960,12.980,13.110,13.160,12.780,'
+           '13.110,13.120,33197794,431288810.950,34052,13.110,13000,13.100,86500,13.090,'
+           '5200,13.080,27500,13.070,89500,13.120,120900,13.130,29300,13.140,173300,'
+           '13.150,45700,13.160,2026-12-10,15:35:30,00,D|16800|220248.000";')
+bar = m._parse_sina_realtime_a("002379", sina_rt)
+check("新浪快照拼出当天日线", bar and bar["trade_date"] == "2026-12-10" and bar["close"] == 13.11,
+      str(bar))
+check("快照成交量按手存", bar and bar["volume"] == 331977, str(bar and bar["volume"]))
+check("快照涨跌幅按昨收现算", bar and abs(bar["pct_change"] - 1.0015) < 1e-4, str(bar and bar["pct_change"]))
+
+tx_hk = "v_hk01810=\"" + "~".join(
+    ["100", "小米集团-W", "01810", "24.300", "24.660", "24.520", "74206963.0"]
+    + ["0"] * 23
+    + ["2026/12/10 15:51:18", "-0.360", "-1.46", "24.720", "24.240",
+       "24.300", "74206963.0", "1813447281.952"]
+) + "\";"
+hk_bar = m._parse_tx_realtime("01810", tx_hk, hk=True)
+check("腾讯快照解析港股当天", hk_bar and hk_bar["trade_date"] == "2026-12-10"
+      and hk_bar["close"] == 24.3 and hk_bar["volume"] == 74206963, str(hk_bar))
+
+# 停牌时现价为 0，不能写成一根 0 元日线
+suspend = sina_rt.replace(",13.110,13.160,12.780,", ",0.000,0.000,0.000,")
+check("停牌快照不写 0 元日线", m._parse_sina_realtime_a("002379", suspend) is None, "")
+
+# 端到端：库里只到昨天，sync 走实时补丁后应多出当天一行
+db_patch = str(Path(tempfile.gettempdir()) / "ashare_patch_test.db")
+Path(db_patch).unlink(missing_ok=True)
+conn = m.connect(Path(db_patch))
+m.upsert_rows(conn, [("600519", "2026-12-09", "", 10.0, 10.2, 9.9, 10.0, 1000, 1e6,
+                      1.0, 0.5, 0.05, None, "2026-12-09T00:00:00")])
+real_bar = m.fetch_realtime_bar
+m.fetch_realtime_bar = lambda symbol: m._realtime_bar("2026-12-10", 10.1, 10.4, 10.0, 10.3, 10.0, 1200, 1.2e6)
+try:
+    patched = m.patch_today_bar(conn, "600519", "", "20261210", "2026-12-10T16:00:00")
+finally:
+    m.fetch_realtime_bar = real_bar
+row = conn.execute("SELECT close, volume FROM stock_daily WHERE trade_date='2026-12-10'").fetchone()
+conn.close()
+Path(db_patch).unlink(missing_ok=True)
+check("日线缺口用实时补丁填上", patched == 1 and row and row[0] == 10.3, str(row))
+
 failed = [n for n, ok in checks if not ok]
 print(f"\n{len(checks) - len(failed)}/{len(checks)} 通过")
 sys.exit(1 if failed else 0)

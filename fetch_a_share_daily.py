@@ -569,6 +569,145 @@ def _is_rate_limited(exc: BaseException) -> bool:
     return any("ratelimit" in cls.__name__.lower() for cls in type(exc).__mro__)
 
 
+def _realtime_bar(trade_date: str, open_: float, high: float, low: float, close: float,
+                  prev_close: float, volume: float, amount: float) -> dict[str, Any]:
+    """把实时快照拼成一根日线；涨跌额/幅/振幅都按昨收现算，口径与日线接口一致。"""
+    change = close - prev_close if prev_close else None
+    return {
+        "trade_date": trade_date,
+        "open": open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+        "amount": amount,
+        "change": round(change, 3) if change is not None else None,
+        "pct_change": round(change / prev_close * 100, 4) if change is not None and prev_close else None,
+        "amplitude": round((high - low) / prev_close * 100, 4) if prev_close else None,
+    }
+
+
+def _parse_sina_realtime_a(symbol: str, text: str) -> dict[str, Any] | None:
+    """新浪 A 股快照：名字,今开,昨收,现价,最高,最低,...,成交量(股),成交额(元),...,日期,时间。"""
+    payload = text.split('"')[1] if '"' in text else ""
+    parts = payload.split(",")
+    if len(parts) < 32:
+        return None
+    try:
+        open_, prev, close, high, low = (float(parts[i]) for i in (1, 2, 3, 4, 5))
+        volume_shares = float(parts[8] or 0)
+        amount = float(parts[9] or 0)
+    except ValueError:
+        return None
+    # 停牌/未开盘时现价为 0，不能写成一根 0 元日线
+    if close <= 0 or prev <= 0:
+        return None
+    return _realtime_bar(parts[30], open_, high, low, close, prev, int(volume_shares // 100), amount)
+
+
+def _parse_tx_realtime(symbol: str, text: str, *, hk: bool) -> dict[str, Any] | None:
+    """腾讯快照：3=现价 4=昨收 5=今开 33=最高 34=最低 30=行情时间。
+
+    A 股 6/36 是成交量（手）、35 是 "价/量/额"；港股 36 是成交量（股）、37 是成交额（元）。
+    """
+    payload = text.split('"')[1] if '"' in text else ""
+    parts = payload.split("~")
+    if len(parts) < 38:
+        return None
+    try:
+        close, prev, open_, high, low = (float(parts[i]) for i in (3, 4, 5, 33, 34))
+    except ValueError:
+        return None
+    if close <= 0 or prev <= 0:
+        return None
+    if hk:
+        volume, amount = float(parts[36] or 0), float(parts[37] or 0)
+    else:
+        volume, amount = float(parts[6] or 0), 0.0
+        tri = (parts[35] or "").split("/")
+        if len(tri) == 3:
+            try:
+                volume, amount = float(tri[1] or 0), float(tri[2] or 0)
+            except ValueError:
+                pass
+    stamp = parts[30] or ""
+    digits = re.sub(r"\D", "", stamp)[:8]
+    if len(digits) != 8:
+        return None
+    return _realtime_bar(f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}",
+                         open_, high, low, close, prev, int(volume), amount)
+
+
+def _realtime_text(url: str) -> str:
+    import requests
+
+    resp = requests.get(
+        url,
+        timeout=8,
+        headers={
+            "Referer": "https://finance.sina.com.cn",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        },
+    )
+    resp.encoding = "gbk"
+    return resp.text
+
+
+def fetch_realtime_bar(symbol: str) -> dict[str, Any] | None:
+    """用收盘后的实时快照拼出「当天」这根日线。
+
+    日线接口（新浪 / 腾讯 / 东财）通常在收盘后还要滞后一段时间才补上当天，
+    只靠它们的话，收盘后刷新会一直停在昨天。这里拿实时行情兜底，
+    等日线接口放出当天数据后，UPSERT 会用更权威的数值覆盖掉。
+    """
+    code = normalize_symbol(symbol)
+    hk = is_hk_symbol(symbol)
+    attempts: list[tuple[str, Callable[[], dict[str, Any] | None]]] = []
+    if hk:
+        # 港股走腾讯：字段和 A 股同一套，新浪 rt_hk 的字段顺序各版本还不统一
+        attempts.append(("腾讯", lambda: _parse_tx_realtime(
+            code, _realtime_text(f"https://qt.gtimg.cn/q=hk{code}"), hk=True)))
+    else:
+        prefixed = symbol_with_prefix(code)
+        attempts.append(("新浪", lambda: _parse_sina_realtime_a(
+            code, _realtime_text(f"https://hq.sinajs.cn/list={prefixed}"))))
+        attempts.append(("腾讯", lambda: _parse_tx_realtime(
+            code, _realtime_text(f"https://qt.gtimg.cn/q={prefixed}"), hk=False)))
+
+    for label, run in attempts:
+        try:
+            bar = run()
+        except Exception as exc:                    # noqa: BLE001 - 兜底源失败不影响主流程
+            logger.warning("[%s] %s 实时快照失败（%s: %s）", symbol, label,
+                           type(exc).__name__, str(exc)[:100])
+            continue
+        if bar:
+            logger.info("[%s] 用%s实时快照补当天日线 %s 收 %s", symbol, label,
+                        bar["trade_date"], bar["close"])
+            return bar
+    return None
+
+
+def patch_today_bar(conn: sqlite3.Connection, symbol: str, adjust: str,
+                    end_date: str, now_iso: str) -> int:
+    """日线接口没今天的数据时，补一根实时收盘日线；返回写入行数。"""
+    try:
+        target = datetime.strptime(end_date, "%Y%m%d").strftime("%Y-%m-%d")
+    except ValueError:
+        return 0
+    exists = conn.execute(
+        "SELECT 1 FROM stock_daily WHERE symbol = ? AND trade_date = ? AND adjust = ?",
+        (symbol, target, adjust),
+    ).fetchone()
+    if exists:
+        return 0
+    bar = fetch_realtime_bar(symbol)
+    if not bar or bar.get("trade_date") != target:
+        return 0
+    rows = normalize_frame(pd.DataFrame([bar]), symbol, adjust, now_iso)
+    return upsert_rows(conn, rows) if rows else 0
+
+
 def fetch_daily(
     symbol: str,
     start_date: str,
@@ -793,6 +932,13 @@ def sync_symbol(conn: sqlite3.Connection, symbol: str, cfg: SyncConfig) -> SyncR
     rows = normalize_frame(df, symbol, adjust, datetime.now().isoformat(timespec="seconds"))
     if not rows:
         logger.info("[%s] 区间内无新数据（已是最新或停牌）", symbol)
+        patched = patch_today_bar(conn, symbol, adjust, end_date,
+                                  datetime.now().isoformat(timespec="seconds"))
+        if patched:
+            target = datetime.strptime(end_date, "%Y%m%d").strftime("%Y-%m-%d")
+            write_sync_log(conn, symbol, adjust, "ok", patched, target,
+                           "日线接口未放出当天，用实时快照补收盘")
+            return SyncResult(symbol, "ok", patched, target, target, "", "realtime")
         write_sync_log(conn, symbol, adjust, "empty", 0, last_date, "无新数据")
         return SyncResult(symbol, "empty", 0, last_date or "", last_date or "")
 
@@ -800,7 +946,15 @@ def sync_symbol(conn: sqlite3.Connection, symbol: str, cfg: SyncConfig) -> SyncR
     new_last = max(r[1] for r in rows)
     dates = sorted({r[1] for r in rows})
 
-    write_sync_log(conn, symbol, adjust, "ok", written, new_last, f"{len(rows)} 行")
+    # 日线接口只到昨天、但今天已经收盘：补一根实时收盘线，别让页面停在昨天
+    patched = patch_today_bar(conn, symbol, adjust, end_date,
+                              datetime.now().isoformat(timespec="seconds"))
+    if patched:
+        new_last = max(new_last, datetime.strptime(end_date, "%Y%m%d").strftime("%Y-%m-%d"))
+        dates = sorted(set(dates) | {new_last})
+        written += patched
+
+    write_sync_log(conn, symbol, adjust, "ok", written, new_last, f"{written} 行")
     logger.info("[%s] 完成：收到 %d 行，写入 %d 行，最新日期 %s", symbol, len(rows), written, new_last)
     return SyncResult(symbol, "ok", written, dates[0], dates[-1], "", df.attrs.get("source", ""))
 
