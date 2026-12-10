@@ -236,11 +236,33 @@ def pair_trades(conn, symbol: str) -> dict[str, Any]:
 
 
 def summarize(conn, start: str | None = None, end: str | None = None) -> dict[str, Any]:
-    """汇总交易表现。返回结构直接给 API 与复盘 Prompt 共用。"""
+    """汇总交易表现。返回结构直接给 API 与复盘 Prompt 共用。
+
+    窗口（start/end）只筛「成交笔数」和「已平仓结果」，不影响持仓：
+    - 成交按 trade_date 落在窗口内计数；
+    - 已实现盈亏按 **卖出日** 落在窗口内统计，但 FIFO 配对永远用全量成交——
+      否则窗口外的建仓买不进配对里，卖出会被当成没成本、盈亏直接失真；
+    - 持仓是此刻的状态，同理用全量成交还原。
+    """
     from app.services.trades import all_trades_for_stats
 
-    trades = all_trades_for_stats(conn, start=start, end=end)
-    matched = fifo_match(trades)
+    everything = all_trades_for_stats(conn)
+    windowed = start is not None or end is not None
+
+    def _in_window(day: str | None) -> bool:
+        if not windowed:
+            return True
+        if not day:
+            return False
+        if start and day < start:
+            return False
+        if end and day > end:
+            return False
+        return True
+
+    trades = [t for t in everything if _in_window(t["trade_date"])] if windowed else everything
+    matched = [m for m in fifo_match(everything) if _in_window(m["sell_date"])] if windowed \
+        else fifo_match(everything)
 
     buy_amount = sum(float(t["price"]) * int(t["quantity"]) for t in trades if t["side"] == "buy")
     sell_amount = sum(float(t["price"]) * int(t["quantity"]) for t in trades if t["side"] == "sell")
@@ -251,9 +273,12 @@ def summarize(conn, start: str | None = None, end: str | None = None) -> dict[st
     realized = sum(item["pnl"] for item in matched)
     closed = len(wins) + len(losses)
 
-    # 持仓：FIFO 后剩余买入批次（成本含买入手续费分摊，与已实现盈亏口径保持一致）
+    # 持仓：FIFO 后剩余买入批次（成本含买入手续费分摊，与已实现盈亏口径保持一致）。
+    # 持仓是「此刻」的状态，跟统计窗口无关——只拿窗口内的成交做 FIFO 会把持仓算残，
+    # 所以这里的批次永远用全量成交还原，窗口只影响上面的成交/盈亏/胜率。
+    holdings = everything
     lots: dict[str, deque[list[float]]] = defaultdict(deque)
-    for trade in sorted(trades, key=lambda t: (t["symbol"], t["trade_date"], t.get("trade_time") or "", t["id"])):
+    for trade in sorted(holdings, key=lambda t: (t["symbol"], t["trade_date"], t.get("trade_time") or "", t["id"])):
         quantity = int(trade["quantity"])
         if trade["side"] == "buy":
             unit_fee = float(trade.get("fee") or 0) / quantity if quantity else 0.0

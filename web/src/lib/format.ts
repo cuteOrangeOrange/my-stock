@@ -68,4 +68,12 @@ export const todayISO = (): string => {
   return new Date(now.getTime() - offset).toISOString().slice(0, 10)
 }
 
+/** 往前推 N 天的日期（本地时区），用于「近 30 日」这类统计窗口 */
+export const daysAgoISO = (days: number): string => {
+  const now = new Date()
+  now.setDate(now.getDate() - days)
+  const offset = now.getTimezoneOffset() * 60_000
+  return new Date(now.getTime() - offset).toISOString().slice(0, 10)
+}
+
 export const shortDate = (iso: string): string => (iso ?? '').slice(5)

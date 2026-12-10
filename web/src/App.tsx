@@ -25,7 +25,7 @@ import { TagStatsPanel } from './components/TagStatsPanel'
 import { AttributionPanel } from './components/AttributionPanel'
 import { TradePlanPanel } from './components/TradePlanPanel'
 import { DiagnoseDrawer } from './components/DiagnoseDrawer'
-import { todayISO } from './lib/format'
+import { daysAgoISO, todayISO } from './lib/format'
 import { useTheme } from './hooks/useTheme'
 
 export default function App() {
@@ -48,6 +48,8 @@ export default function App() {
   const [tradeTotal, setTradeTotal] = useState(0)
   const [tradeLimit, setTradeLimit] = useState(50)
   const [stats, setStats] = useState<TradeStats | null>(null)
+  /** 头部的「今日成交」：只统计当天录入的成交笔数 */
+  const [todayTradeCount, setTodayTradeCount] = useState(0)
   /** 按买入标签拆的战法战绩 */
   const [tagStats, setTagStats] = useState<TagStats | null>(null)
   const [attribution, setAttribution] = useState<Attribution | null>(null)
@@ -76,9 +78,13 @@ export default function App() {
 
   // 不再只拉「今天」：默认最近 50 笔，按日期倒序，面板里按天分组展示
   const loadTrades = useCallback(async () => {
-    const [list, stat, byTag, byAttribution] = await Promise.all([
+    const since = daysAgoISO(30)
+    const [list, stat, todayStat, byTag, byAttribution] = await Promise.all([
       api.trades(undefined, undefined, tradeLimit),
-      api.stats(undefined, today),
+      // 「近 30 日表现」用真正的 30 天窗口，持仓由后端按全量成交还原
+      api.stats(since, today),
+      // 头部的「今日成交」只算当天，不能拿全期笔数冒充
+      api.stats(today, today),
       api.tagStats(),
       // 归因面板挂了也不能拖垮整页刷新：只是少一块图，交易记录还能看
       api.attribution().catch(() => null),
@@ -86,6 +92,7 @@ export default function App() {
     setTrades(list.items)
     setTradeTotal(list.total)
     setStats(stat)
+    setTodayTradeCount(todayStat.overview.trade_count)
     setTagStats(byTag)
     setAttribution(byAttribution)
   }, [today, tradeLimit])
@@ -410,6 +417,7 @@ export default function App() {
         refreshing={refreshing}
         onRefresh={() => void refresh()}
         overview={stats?.overview ?? null}
+        todayCount={todayTradeCount}
         theme={theme}
         onToggleTheme={toggleTheme}
       />

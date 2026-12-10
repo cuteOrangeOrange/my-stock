@@ -10,6 +10,8 @@ interface Props {
   refreshing: boolean
   onRefresh: () => void
   overview: StatsOverview | null
+  /** 今天的成交笔数（当天），别拿全期笔数冒充 */
+  todayCount: number
   theme: Theme
   onToggleTheme: () => void
 }
@@ -20,6 +22,7 @@ export function Header({
   refreshing,
   onRefresh,
   overview,
+  todayCount,
   theme,
   onToggleTheme,
 }: Props) {
@@ -44,7 +47,7 @@ export function Header({
             最新交易日 <span className="tnum text-ink-2">{lastDate ?? '—'}</span>
           </span>
           <span>
-            今日成交 <span className="tnum text-ink-2">{overview?.trade_count ?? 0}</span> 笔
+            今日成交 <span className="tnum text-ink-2">{todayCount}</span> 笔
           </span>
           <span>
             近30日已实现{' '}

@@ -37,10 +37,14 @@ export function StatsPanel({ stats }: Props) {
     <Card>
       <CardHeader
         title="近 30 日表现"
-        subtitle="FIFO 已实现口径 · 含手续费"
+        subtitle={
+          stats?.range?.start
+            ? `${stats.range.start.slice(5)} ~ ${stats.range.end?.slice(5) ?? ''} · FIFO 已实现`
+            : 'FIFO 已实现口径 · 含手续费'
+        }
         right={
-          <span className="text-[10px] text-faint">
-            平仓 {overview?.closed_count ?? 0} 笔 · 持仓 {positions.length} 只
+          <span className="whitespace-nowrap text-[10px] text-faint">
+            平仓 {overview?.closed_count ?? 0} · 持仓 {positions.length}
           </span>
         }
       />
