@@ -329,12 +329,30 @@ SOURCE_LABELS = {"em": "东财", "sina": "新浪", "tx": "腾讯"}
 SINA_HIST_CANDIDATES = ("stock_zh_a_hist_sina", "stock_zh_a_daily")
 
 
+#: ETF / LOF 的代码段：沪市 5 开头（510/511/512/513/515/516/518/560/562/588…），
+#: 深市 15/16/18 开头（159 创业板 ETF、160/161 LOF、184 等）。
+#: 漏判会掉到 bj 前缀，新浪/腾讯直接报「没有 bj588210 的历史行情」。
+SH_FUND_PREFIXES = ("5",)
+SZ_FUND_PREFIXES = ("15", "16", "18")
+
+
+def is_fund(symbol: str) -> bool:
+    code = normalize_symbol(symbol)
+    return len(code) == 6 and (
+        code.startswith(SH_FUND_PREFIXES) or code.startswith(SZ_FUND_PREFIXES)
+    )
+
+
 def symbol_with_prefix(symbol: str) -> str:
-    """600519 -> sh600519；000001 -> sz000001；830799 -> bj830799。"""
+    """600519 -> sh600519；000001 -> sz000001；588210 -> sh588210；830799 -> bj830799。"""
     code = normalize_symbol(symbol)
     if code.startswith(("60", "68", "90")):        # 沪市主板 / 科创板 / B 股
         return "sh" + code
     if code.startswith(("00", "30", "20")):        # 深市主板 / 创业板 / B 股
+        return "sz" + code
+    if code.startswith(SH_FUND_PREFIXES):          # 沪市 ETF / LOF
+        return "sh" + code
+    if code.startswith(SZ_FUND_PREFIXES):          # 深市 ETF / LOF
         return "sz" + code
     return "bj" + code                              # 北交所 4xx / 8xx / 92x
 

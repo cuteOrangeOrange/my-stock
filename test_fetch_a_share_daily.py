@@ -150,6 +150,12 @@ check("脏行被过滤", len(m.normalize_frame(dirty, "600519", "", "now")) == 1
 check("代码加市场前缀",
       [m.symbol_with_prefix(s) for s in ("600519", "000001", "300750", "688981", "830799")]
       == ["sh600519", "sz000001", "sz300750", "sh688981", "bj830799"])
+# ETF / LOF 不能掉进 bj：58xxxx 是沪市科创板 ETF，159xxx 是深市 ETF
+check("ETF 前缀不给 bj",
+      [m.symbol_with_prefix(s) for s in ("588210", "510300", "512880", "159915", "161725")]
+      == ["sh588210", "sh510300", "sh512880", "sz159915", "sz161725"])
+check("ETF 识别", all(m.is_fund(s) for s in ("588210", "510300", "159915"))
+      and not any(m.is_fund(s) for s in ("600519", "002379", "830799")))
 check("源列表解析", m.parse_sources("sina, EM ,tx") == ("sina", "em", "tx")
       and m.parse_sources("") == m.DEFAULT_SOURCES)
 
