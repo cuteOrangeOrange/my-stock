@@ -555,6 +555,20 @@ HK_SOURCE_FETCHERS: dict[str, Callable[..., pd.DataFrame]] = {
 HK_DEFAULT_SOURCES: tuple[str, ...] = ("sina", "em")
 
 
+#: 东财 push2 一旦限流，同一批同步里剩下的标的再撞它只会拖慢整体、并延长限流；
+#: 命中后整源冷却，直接走后面的新浪/腾讯
+SOURCE_COOLDOWN_SECONDS = 180.0
+_source_blocked_until: dict[str, float] = {}
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    """按异常类型判定限流：akshare 抛 Push2RateLimitError(RateLimitError)。
+
+    只看类型不看文案——模拟测试里也会构造带「限流」字样的 RuntimeError。
+    """
+    return any("ratelimit" in cls.__name__.lower() for cls in type(exc).__mro__)
+
+
 def fetch_daily(
     symbol: str,
     start_date: str,
@@ -578,6 +592,12 @@ def fetch_daily(
         if fetcher is None:
             raise ValueError(f"未知数据源 {source!r}，可选: {', '.join(table)}")
 
+        blocked = _source_blocked_until.get(source, 0.0) - time.monotonic()
+        if blocked > 0:
+            logger.debug("[%s] 跳过 %s 源（限流冷却中，还剩 %.0fs）", symbol, source, blocked)
+            errors.append(f"{source}: 限流冷却中（{blocked:.0f}s）")
+            continue
+
         label = SOURCE_LABELS.get(source, source)
         try:
             df = fetcher(symbol, start_date, end_date, adjust, period)
@@ -586,6 +606,12 @@ def fetch_daily(
             errors.append(f"{source}: {exc}")
             continue
         except Exception as exc:                    # noqa: BLE001 - 上游异常类型不可控
+            if _is_rate_limited(exc):
+                _source_blocked_until[source] = time.monotonic() + SOURCE_COOLDOWN_SECONDS
+                logger.warning(
+                    "[%s] %s 源被限流，后续 %d 秒内跳过该源",
+                    symbol, label, SOURCE_COOLDOWN_SECONDS,
+                )
             logger.warning(
                 "[%s] %s 源失败（%s: %s），尝试下一个源",
                 symbol, label, type(exc).__name__, str(exc)[:120],

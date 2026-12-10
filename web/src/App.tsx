@@ -133,14 +133,14 @@ export default function App() {
     if (refreshInFlight.current) return
     refreshInFlight.current = true
     setRefreshing(true)
+
+    let symbols: string[] = []
     try {
       const { items } = await api.watchlist()
       setWatchlist(items)
-      const symbols = items.map((item) => item.symbol)
-      let note: string | null = null
+      symbols = items.map((item) => item.symbol)
       if (symbols.length > 0) {
-        // 先把库补到最新交易日，再读快照，避免页面停在昨天
-        note = await syncIfStale(symbols)
+        // 先读本地库出数：快照和成交都在 SQLite 里，没理由陪着上游限流一起等
         const snapshot = await api.snapshot(symbols)
         setRows(snapshot.items)
         setSelected((prev) => (prev && symbols.includes(prev) ? prev : symbols[0]))
@@ -150,15 +150,32 @@ export default function App() {
       }
       await loadTrades()
       setStatus('online')
-      setBanner(note)
+      setBanner(null)
       setChartVersion((version) => version + 1)
     } catch (error) {
       setStatus('offline')
       setBanner(error instanceof Error ? error.message : '加载失败，请检查后端')
+      return
     } finally {
       refreshInFlight.current = false
       setRefreshing(false)
     }
+
+    // 补行情放后台：东财限流时 9 只标的要十几秒，串在首屏里就是「整页没数据」
+    if (!symbols.length) return
+    void (async () => {
+      const note = await syncIfStale(symbols)
+      if (!note) return
+      setBanner(note)
+      try {
+        const snapshot = await api.snapshot(symbols)
+        setRows(snapshot.items)
+        setChartVersion((version) => version + 1)
+        await loadTrades()
+      } catch {
+        /* 补完读库失败就保持现有画面，等下次刷新 */
+      }
+    })()
   }, [loadTrades, syncIfStale])
 
   // 首次加载
